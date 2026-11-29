@@ -11,3 +11,4 @@ coverage/
 *.keystore
 keystore.properties
 !keystore.properties.example
+!android/app/google-services.json
