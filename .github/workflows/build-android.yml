@@ -66,6 +66,32 @@ jobs:
         run: |
           git fetch origin 'refs/tags/*:refs/tags/*' --force || true
 
+      - name: Pre-Build Check - Verify Firebase google-services.json
+        run: |
+          GOOGLE_SERVICES_PATH="android/app/google-services.json"
+          echo "Checking required Firebase config at '${GOOGLE_SERVICES_PATH}' on ref '${{ github.ref }}' (commit ${{ github.sha }})..."
+          if [ ! -f "$GOOGLE_SERVICES_PATH" ]; then
+            echo "::error::Missing required Firebase configuration file at '${GOOGLE_SERVICES_PATH}' in checked-out branch '${{ github.ref_name }}' (commit ${{ github.sha }})."
+            echo "--- Diagnostics ---"
+            echo "Current directory: $(pwd)"
+            echo "Checked-out ref: ${{ github.ref }}"
+            echo "Contents of android/app/:"
+            ls -la android/app/ || true
+            echo "Any *google-services* files in repo:"
+            find . -maxdepth 4 -iname "*google-services*" || true
+            echo "If the file exists locally or on another branch, commit and push it directly to '${{ github.ref_name }}': git add -f android/app/google-services.json && git commit -m 'Add google-services.json' && git push"
+            exit 1
+          fi
+          if [ ! -s "$GOOGLE_SERVICES_PATH" ]; then
+            echo "::error::Firebase configuration file at '${GOOGLE_SERVICES_PATH}' is empty! Please restore the original non-empty 'google-services.json' file."
+            exit 1
+          fi
+          if ! git ls-files --error-unmatch "$GOOGLE_SERVICES_PATH" >/dev/null 2>&1; then
+            echo "::error::'${GOOGLE_SERVICES_PATH}' is present in workspace but NOT tracked by Git!"
+            exit 1
+          fi
+          echo "Verified: '${GOOGLE_SERVICES_PATH}' is tracked by Git and present ($(wc -c < "$GOOGLE_SERVICES_PATH") bytes)."
+
       - name: Determine effective build mode
         id: build_config
         run: |
@@ -107,20 +133,6 @@ jobs:
             echo "package-lock.json not found. Will run regular npm install without caching."
             echo "has_lockfile=false" >> $GITHUB_OUTPUT
           fi
-
-      - name: Pre-Build Check - Verify Firebase google-services.json
-        run: |
-          GOOGLE_SERVICES_PATH="android/app/google-services.json"
-          echo "Checking required Firebase config at '${GOOGLE_SERVICES_PATH}'..."
-          if [ ! -f "$GOOGLE_SERVICES_PATH" ]; then
-            echo "::error::Missing required Firebase configuration file at '${GOOGLE_SERVICES_PATH}'. Please add and commit the original 'google-services.json' file to '${GOOGLE_SERVICES_PATH}' in your GitHub repository branch before running this build."
-            exit 1
-          fi
-          if [ ! -s "$GOOGLE_SERVICES_PATH" ]; then
-            echo "::error::Firebase configuration file at '${GOOGLE_SERVICES_PATH}' is empty! Please restore the original non-empty 'google-services.json' file."
-            exit 1
-          fi
-          echo "Verified: '${GOOGLE_SERVICES_PATH}' exists ($(wc -c < "$GOOGLE_SERVICES_PATH") bytes)."
 
       - name: Set up Node.js (22 LTS)
         uses: actions/setup-node@v4

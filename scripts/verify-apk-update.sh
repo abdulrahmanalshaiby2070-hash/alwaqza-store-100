@@ -126,9 +126,9 @@ if [ -n "$APK_FILE" ]; then
   BADGING="$(head -n 5 "${TMP_DIR}/apk_badging.txt")"
   echo "$BADGING"
 
-  APK_PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)"
-  APK_VC="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
-  APK_VN="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+  APK_PACKAGE="$(sed -n "s/.*package: name='\([^']*\)'.*/\1/p" "${TMP_DIR}/apk_badging.txt" | awk 'NR==1{print}')"
+  APK_VC="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" "${TMP_DIR}/apk_badging.txt" | awk 'NR==1{print}')"
+  APK_VN="$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" "${TMP_DIR}/apk_badging.txt" | awk 'NR==1{print}')"
 
   echo "Detected Package:     $APK_PACKAGE"
   echo "Detected versionCode: $APK_VC"
@@ -227,8 +227,8 @@ if [ -n "$APK_FILE" ]; then
     echo "--- Comparing directly against previous release APK: $PREV_APK_FILE ---"
     "$AAPT2" dump badging "$PREV_APK_FILE" > "${TMP_DIR}/prev_badging.txt"
     PREV_BADGING="$(head -n 5 "${TMP_DIR}/prev_badging.txt")"
-    PREV_APK_PACKAGE="$(printf '%s\n' "$PREV_BADGING" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)"
-    PREV_APK_VC="$(printf '%s\n' "$PREV_BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+    PREV_APK_PACKAGE="$(sed -n "s/.*package: name='\([^']*\)'.*/\1/p" "${TMP_DIR}/prev_badging.txt" | awk 'NR==1{print}')"
+    PREV_APK_VC="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" "${TMP_DIR}/prev_badging.txt" | awk 'NR==1{print}')"
 
     if ! "$APKSIGNER" verify --print-certs "$PREV_APK_FILE" > "${TMP_DIR}/prev_sign.txt" 2>&1; then
       echo "::error::Failed to verify previous release APK signature!"
