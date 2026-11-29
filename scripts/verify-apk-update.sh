@@ -121,11 +121,40 @@ fi
 
 echo "Verified APK signature schemes -> v2: $HAS_V2, v3: $HAS_V3, v3.1: $HAS_V31, v4: $HAS_V4"
 
-APK_CERT_SHA1="$(echo "$SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-1 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
-APK_CERT_SHA256="$(echo "$SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+extract_cert_digest() {
+  local output="$1"
+  local algo="$2"
+  local expected_len="$3"
+  local digest
+
+  digest="$(printf '%s\n' "$output" \
+    | grep -iE "Signer.*certificate[[:space:]]+${algo}[[:space:]]+digest:" \
+    | head -n 1 \
+    | awk '{
+        line = $0;
+        lower = tolower(line);
+        idx = index(lower, "digest:");
+        if (idx > 0) {
+          val = substr(line, idx + 7);
+          sub(/^[ \t]+/, "", val);
+          sub(/[^0-9a-fA-F: ].*$/, "", val);
+          gsub(/[^0-9a-fA-F]/, "", val);
+          print toupper(val);
+        }
+      }')"
+
+  if ! [[ "$digest" =~ ^[0-9A-F]{${expected_len}}$ ]]; then
+    return 1
+  fi
+
+  printf '%s' "$digest"
+}
+
+APK_CERT_SHA1="$(extract_cert_digest "$SIGN_OUTPUT" "SHA-1" 40 || true)"
+APK_CERT_SHA256="$(extract_cert_digest "$SIGN_OUTPUT" "SHA-256" 64 || true)"
 
 if [ -z "$APK_CERT_SHA1" ] || [ -z "$APK_CERT_SHA256" ]; then
-  echo "::error::Could not extract signing certificate SHA-1 / SHA-256 from APK."
+  echo "::error::Could not extract valid signing certificate SHA-1 / SHA-256 digest from apksigner output."
   exit 1
 fi
 
@@ -149,8 +178,12 @@ if [ -n "$PREV_APK_FILE" ] && [ -f "$PREV_APK_FILE" ]; then
   PREV_APK_PACKAGE="$(echo "$PREV_BADGING" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)"
   PREV_APK_VC="$(echo "$PREV_BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
   PREV_SIGN_OUTPUT="$("$APKSIGNER" verify --print-certs "$PREV_APK_FILE" 2>&1)"
-  PREV_CERT_SHA1="$(echo "$PREV_SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-1 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
-  PREV_CERT_SHA256="$(echo "$PREV_SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+  PREV_CERT_SHA1="$(extract_cert_digest "$PREV_SIGN_OUTPUT" "SHA-1" 40 || true)"
+  PREV_CERT_SHA256="$(extract_cert_digest "$PREV_SIGN_OUTPUT" "SHA-256" 64 || true)"
+  if [ -z "$PREV_CERT_SHA1" ] || [ -z "$PREV_CERT_SHA256" ]; then
+    echo "::error::Could not extract valid signing certificate SHA-1 / SHA-256 digest from previous APK."
+    exit 1
+  fi
 
   echo "Previous APK Package:     $PREV_APK_PACKAGE"
   echo "Previous APK versionCode: $PREV_APK_VC"
