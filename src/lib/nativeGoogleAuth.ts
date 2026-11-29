@@ -30,6 +30,36 @@ export function isAndroidWebViewEnvironment(): boolean {
   return /Android/i.test(ua) && (/; wv\)/i.test(ua) || /Version\/\d+\.\d+/i.test(ua));
 }
 
+export interface GoogleAuthEnvironmentInfo {
+  isNativePlatform: boolean;
+  platform: string;
+  isNativeAndroid: boolean;
+  isPluginAvailable: boolean;
+  isAndroidWebView: boolean;
+  hasWebClientId: boolean;
+  origin: string;
+}
+
+export function getGoogleAuthEnvironmentInfo(): GoogleAuthEnvironmentInfo {
+  const isNativePlatform = Capacitor.isNativePlatform();
+  const platform = Capacitor.getPlatform();
+  const isNativeAndroid = isNativePlatform && platform === 'android';
+  const isPluginAvailable = isNativeAndroid && Capacitor.isPluginAvailable('NativeGoogleAuth');
+  const isAndroidWebView = isAndroidWebViewEnvironment();
+  const hasWebClientId = Boolean(firebaseConfig.oAuthClientId && firebaseConfig.oAuthClientId.trim());
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'unknown';
+
+  return {
+    isNativePlatform,
+    platform,
+    isNativeAndroid,
+    isPluginAvailable,
+    isAndroidWebView,
+    hasWebClientId,
+    origin,
+  };
+}
+
 export async function signInWithNativeGoogle(): Promise<NativeGoogleSignInResult> {
   if (!isNativeGoogleAuthAvailable()) {
     const err = new Error(
@@ -38,7 +68,8 @@ export async function signInWithNativeGoogle(): Promise<NativeGoogleSignInResult
     err.code = 'auth/native-plugin-unavailable';
     throw err;
   }
-  const webClientId = firebaseConfig.oAuthClientId;
+
+  const webClientId = (firebaseConfig.oAuthClientId || '').trim();
   if (!webClientId) {
     const err = new Error('معرّف Web Client ID غير متوفر في إعدادات Firebase.') as Error & {
       code?: string;
@@ -46,14 +77,48 @@ export async function signInWithNativeGoogle(): Promise<NativeGoogleSignInResult
     err.code = 'auth/missing-oauth-client-id';
     throw err;
   }
-  return NativeGoogleAuth.signIn({ webClientId });
+
+  console.info('[NativeGoogleAuth] Invoking native signIn', {
+    platform: Capacitor.getPlatform(),
+    webClientIdPrefix: webClientId.slice(0, 16) + '...',
+  });
+
+  const result = await NativeGoogleAuth.signIn({ webClientId });
+  const rawToken = typeof result?.idToken === 'string' ? result.idToken.trim() : '';
+  const jwtParts = rawToken ? rawToken.split('.') : [];
+
+  if (!rawToken || jwtParts.length !== 3) {
+    console.error('[NativeGoogleAuth] Invalid or empty Google ID Token received from native plugin', {
+      hasResult: Boolean(result),
+      resultKeys: result ? Object.keys(result) : [],
+      tokenLength: rawToken.length,
+      jwtSegments: jwtParts.length,
+      email: result?.email || null,
+    });
+    const err = new Error(
+      'لم يُرجع مكوّن Google رمز تعريف (idToken) صالحاً. تحقق من إعدادات Web Client ID وبصمة SHA-1 في Firebase Console.'
+    ) as Error & { code?: string };
+    err.code = 'auth/missing-id-token';
+    throw err;
+  }
+
+  console.info('[NativeGoogleAuth] Valid Google ID Token received', {
+    tokenLength: rawToken.length,
+    jwtSegments: jwtParts.length,
+    email: result.email || null,
+  });
+
+  return {
+    ...result,
+    idToken: rawToken,
+  };
 }
 
 export async function signOutNativeGoogle(): Promise<void> {
   if (!isNativeAndroidPlatform()) return;
   try {
     await NativeGoogleAuth.signOut();
-  } catch {
-    // Non-blocking native sign-out cleanup
+  } catch (err) {
+    console.warn('[NativeGoogleAuth] Non-blocking native signOut error:', err);
   }
 }

@@ -4,6 +4,7 @@ import {
   onAuthStateChanged,
   signInWithPopup,
   signInWithCredential,
+  browserPopupRedirectResolver,
   GoogleAuthProvider,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
@@ -35,6 +36,7 @@ import {
   isNativeAndroidPlatform,
   isNativeGoogleAuthAvailable,
   isAndroidWebViewEnvironment,
+  getGoogleAuthEnvironmentInfo,
   signInWithNativeGoogle,
   signOutNativeGoogle,
 } from '../lib/nativeGoogleAuth';
@@ -522,6 +524,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (
+      code === 'auth/argument-error' ||
+      lower.includes('argument-error')
+    ) {
+      return {
+        isCancelled: false,
+        message: `تعذر تمرير بيانات الاعتماد أو تهيئة نافذة Google إلى Firebase (${code || 'auth/argument-error'}). تم تسجيل التفاصيل في Console.`,
+      };
+    }
+
+    if (
       code === 'auth/operation-not-supported-in-this-environment' ||
       raw.includes('disallowed_useragent') ||
       raw.includes('operation-not-supported-in-this-environment')
@@ -541,6 +553,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const signInWithGooglePlatform = async () => {
+    const envInfo = getGoogleAuthEnvironmentInfo();
+    console.info('[GoogleAuth] Environment check:', envInfo);
+
     if (isNativeAndroidPlatform()) {
       if (!isNativeGoogleAuthAvailable()) {
         const err = new Error(
@@ -549,13 +564,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         err.code = 'auth/native-plugin-unavailable';
         throw err;
       }
+
       const nativeResult = await signInWithNativeGoogle();
-      if (!nativeResult?.idToken) {
-        throw new Error(
-          'لم يُرجع Google رمز التحقق (idToken). تأكد من إعداد Web Client ID و SHA-1 في Firebase Console.'
-        );
+      const idToken = typeof nativeResult?.idToken === 'string' ? nativeResult.idToken.trim() : '';
+      if (!idToken || idToken.split('.').length !== 3) {
+        const err = new Error(
+          'لم يُرجع Google رمز التحقق (idToken) بصيغة JWT صالحة. تأكد من إعداد Web Client ID و SHA-1 في Firebase Console.'
+        ) as Error & { code?: string };
+        err.code = 'auth/missing-id-token';
+        throw err;
       }
-      const credential = GoogleAuthProvider.credential(nativeResult.idToken);
+
+      const credential = GoogleAuthProvider.credential(idToken);
+      console.info('[GoogleAuth] Created Firebase GoogleAuthCredential', {
+        providerId: credential.providerId,
+        signInMethod: credential.signInMethod,
+        tokenLength: idToken.length,
+      });
+
       const result = await signInWithCredential(auth, credential);
       if (result.user) {
         await fetchUserProfile(result.user);
@@ -572,7 +598,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     googleProvider.setCustomParameters({ prompt: 'select_account' });
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
     if (result.user) {
       await fetchUserProfile(result.user);
     }
@@ -584,7 +610,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (err: any) {
       const parsed = formatGoogleAuthError(err);
       if (!parsed.isCancelled) {
-        console.warn('Google Sign-In error:', err?.code || err?.message);
+        console.error('[GoogleAuth Error Details]', {
+          code: err?.code || null,
+          name: err?.name || null,
+          message: err?.message || String(err),
+          customData: err?.customData || null,
+          env: getGoogleAuthEnvironmentInfo(),
+          error: err,
+        });
       }
       const wrapped = new Error(parsed.message) as Error & { code?: string; isCancelled?: boolean };
       wrapped.code = err?.code;
@@ -604,7 +637,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (err: any) {
       const parsed = formatGoogleAuthError(err);
       if (!parsed.isCancelled) {
-        console.warn('Admin Google link error:', err?.code || err?.message);
+        console.error('[Admin GoogleAuth Error Details]', {
+          code: err?.code || null,
+          name: err?.name || null,
+          message: err?.message || String(err),
+          customData: err?.customData || null,
+          env: getGoogleAuthEnvironmentInfo(),
+          error: err,
+        });
       }
       const wrapped = new Error(parsed.message) as Error & { code?: string; isCancelled?: boolean };
       wrapped.code = err?.code;

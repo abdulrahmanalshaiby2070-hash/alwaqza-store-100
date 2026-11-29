@@ -32,6 +32,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, initialMo
       if (err?.isCancelled) {
         setError('تم إلغاء تسجيل الدخول عبر Google.');
       } else {
+        console.error('[AuthModal Google Login Error]', {
+          code: err?.code,
+          message: err?.message,
+          err,
+        });
         setError(err?.message || 'تعذر تسجيل الدخول بحساب Google، يرجى المحاولة مرة أخرى.');
       }
     } finally {

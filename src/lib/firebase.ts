@@ -5,6 +5,7 @@ import {
   indexedDBLocalPersistence,
   browserLocalPersistence,
   browserSessionPersistence,
+  browserPopupRedirectResolver,
   GoogleAuthProvider,
   Auth,
 } from 'firebase/auth';
@@ -28,8 +29,10 @@ try {
       browserLocalPersistence,
       browserSessionPersistence,
     ],
+    popupRedirectResolver: browserPopupRedirectResolver,
   });
-} catch {
+} catch (err) {
+  console.warn('[Firebase Auth] initializeAuth fallback to getAuth:', err);
   authInstance = getAuth(app);
 }
 export const auth = authInstance;
