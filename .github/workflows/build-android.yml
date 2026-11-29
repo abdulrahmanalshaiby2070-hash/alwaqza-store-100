@@ -108,6 +108,20 @@ jobs:
             echo "has_lockfile=false" >> $GITHUB_OUTPUT
           fi
 
+      - name: Pre-Build Check - Verify Firebase google-services.json
+        run: |
+          GOOGLE_SERVICES_PATH="android/app/google-services.json"
+          echo "Checking required Firebase config at '${GOOGLE_SERVICES_PATH}'..."
+          if [ ! -f "$GOOGLE_SERVICES_PATH" ]; then
+            echo "::error::Missing required Firebase configuration file at '${GOOGLE_SERVICES_PATH}'. Please add and commit the original 'google-services.json' file to '${GOOGLE_SERVICES_PATH}' in your GitHub repository branch before running this build."
+            exit 1
+          fi
+          if [ ! -s "$GOOGLE_SERVICES_PATH" ]; then
+            echo "::error::Firebase configuration file at '${GOOGLE_SERVICES_PATH}' is empty! Please restore the original non-empty 'google-services.json' file."
+            exit 1
+          fi
+          echo "Verified: '${GOOGLE_SERVICES_PATH}' exists ($(wc -c < "$GOOGLE_SERVICES_PATH") bytes)."
+
       - name: Set up Node.js (22 LTS)
         uses: actions/setup-node@v4
         with:
@@ -266,6 +280,15 @@ jobs:
         run: |
           chmod +x android/gradlew
           chmod +x scripts/verify-apk-update.sh
+
+      - name: Confirm google-services.json Intact Before Gradle Build
+        run: |
+          GOOGLE_SERVICES_PATH="android/app/google-services.json"
+          if [ ! -f "$GOOGLE_SERVICES_PATH" ] || [ ! -s "$GOOGLE_SERVICES_PATH" ]; then
+            echo "::error::'${GOOGLE_SERVICES_PATH}' is missing or empty prior to Gradle build! Ensure no sync or cleanup step removes it."
+            exit 1
+          fi
+          echo "Pre-Gradle check passed: '${GOOGLE_SERVICES_PATH}' is present and ready."
 
       # -------------------------------------------------------------
       # 5. Build APK & AAB
