@@ -1,14 +1,32 @@
 apply plugin: 'com.android.application'
 
 android {
-    namespace = "com.alwaqzastore.app"
+    def fixedPackageName = "com.alwaqzastore.app"
+    def versionJsonFile = rootProject.file("../version.json")
+    def versionConfig = versionJsonFile.exists() ? new groovy.json.JsonSlurper().parse(versionJsonFile) : [:]
+    if (versionConfig.packageName && versionConfig.packageName != fixedPackageName) {
+        throw new GradleException("Package name mismatch in version.json: expected '${fixedPackageName}', found '${versionConfig.packageName}'.")
+    }
+
+    def rawVersionCode = project.findProperty("APP_VERSION_CODE") ?: System.getenv("ANDROID_VERSION_CODE") ?: versionConfig.versionCode ?: 1
+    def resolvedVersionCode = rawVersionCode.toString().trim().toInteger()
+    if (resolvedVersionCode < 1) {
+        throw new GradleException("Invalid versionCode: ${resolvedVersionCode}. Must be >= 1.")
+    }
+
+    def resolvedVersionName = (project.findProperty("APP_VERSION_NAME") ?: System.getenv("ANDROID_VERSION_NAME") ?: versionConfig.versionName ?: "1.0.0").toString().trim()
+    if (!(resolvedVersionName ==~ /^\d+\.\d+\.\d+$/)) {
+        throw new GradleException("Invalid Semantic Versioning versionName: '${resolvedVersionName}'. Expected MAJOR.MINOR.PATCH.")
+    }
+
+    namespace = fixedPackageName
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.alwaqzastore.app"
+        applicationId fixedPackageName
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -72,6 +90,19 @@ android {
             if (isSigningConfigured) {
                 signingConfig signingConfigs.release
             }
+        }
+    }
+
+    gradle.taskGraph.whenReady { taskGraph ->
+        def needsReleaseSigning = taskGraph.allTasks.any { task ->
+            def name = task.name.toLowerCase()
+            name.contains("release") && (name.startsWith("assemble") || name.startsWith("package") || name.startsWith("bundle") || name.startsWith("sign"))
+        }
+        if (needsReleaseSigning && !isSigningConfigured) {
+            throw new GradleException(
+                "RELEASE SIGNING ERROR: Release keystore is not configured! " +
+                "Refusing to produce an unsigned Release APK/AAB to preserve Android update compatibility."
+            )
         }
     }
 

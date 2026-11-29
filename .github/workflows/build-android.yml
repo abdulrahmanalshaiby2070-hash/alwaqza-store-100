@@ -21,32 +21,83 @@ on:
           - apk_only
           - aab_only
       build_mode:
-        description: 'Build Mode (debug or release)'
+        description: 'Build Mode (release recommended for installable updates)'
         required: true
-        default: 'both'
+        default: 'release'
         type: choice
         options:
+          - release
           - both
           - debug
-          - release
+      version_bump:
+        description: 'Semantic Version Bump (MAJOR.MINOR.PATCH)'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      min_version_code:
+        description: 'Optional minimum versionCode floor (leave empty for automatic +1)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Android APK and AAB
+    name: Build & Verify Android Release
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with full git history & tags
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch all remote release tags
+        run: |
+          git fetch origin 'refs/tags/*:refs/tags/*' --force || true
+
+      - name: Determine effective build mode
+        id: build_config
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            EFFECTIVE_MODE="debug"
+            IS_RELEASE="false"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            EFFECTIVE_MODE="${{ github.event.inputs.build_mode }}"
+            if [ "$EFFECTIVE_MODE" = "debug" ]; then
+              IS_RELEASE="false"
+            else
+              IS_RELEASE="true"
+            fi
+          else
+            # On push to main/master: always build signed release only to guarantee update compatibility
+            EFFECTIVE_MODE="release"
+            IS_RELEASE="true"
+          fi
+          echo "effective_mode=${EFFECTIVE_MODE}" >> $GITHUB_OUTPUT
+          echo "is_release=${IS_RELEASE}" >> $GITHUB_OUTPUT
+          echo "Effective build mode: ${EFFECTIVE_MODE} (is_release=${IS_RELEASE})"
 
       - name: Verify package configuration and lockfile
         id: check_lockfile
         run: |
           echo "Verifying project structure..."
-          if [ -f "package.json" ]; then
-            echo "package.json found."
-          else
-            echo "package.json is missing!"
+          if [ ! -f "package.json" ]; then
+            echo "::error::package.json is missing!"
+            exit 1
+          fi
+          if [ ! -f "version.json" ]; then
+            echo "::error::version.json is missing!"
             exit 1
           fi
           if [ -f "package-lock.json" ]; then
@@ -69,6 +120,128 @@ jobs:
           echo "Active npm: $(npm -v)"
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 22) { console.error('Node.js >= 22 is required by Capacitor CLI, found ' + process.versions.node); process.exit(1); }"
 
+      # -------------------------------------------------------------
+      # 1. Resolve Monotonic versionCode & SemVer + Verify Fixed Package Name
+      # -------------------------------------------------------------
+      - name: Resolve Monotonic Version & Verify Package Integrity
+        id: resolve_version
+        env:
+          VERSION_BUMP: ${{ github.event.inputs.version_bump || 'patch' }}
+          MIN_ANDROID_VERSION_CODE: ${{ github.event.inputs.min_version_code || vars.MIN_ANDROID_VERSION_CODE || '' }}
+        run: |
+          node scripts/resolve-android-version.mjs
+
+      - name: Set up Java JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 21
+
+      # -------------------------------------------------------------
+      # 2. Pre-Build Signing Secrets & Original Keystore Verification
+      # -------------------------------------------------------------
+      - name: Verify Signing Secrets & Original Keystore Fingerprint
+        if: ${{ steps.build_config.outputs.is_release == 'true' }}
+        id: prepare_keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'alwaqza-store' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_RELEASE_CERT_SHA256: ${{ secrets.EXPECTED_RELEASE_CERT_SHA256 || secrets.ANDROID_EXPECTED_RELEASE_CERT_SHA256 }}
+        run: |
+          echo "Validating required GitHub Actions signing secrets before build..."
+          MISSING_SECRETS=""
+          [ -z "$KEYSTORE_BASE64" ] && MISSING_SECRETS="${MISSING_SECRETS} KEYSTORE_BASE64"
+          [ -z "$KEYSTORE_PASSWORD" ] && MISSING_SECRETS="${MISSING_SECRETS} KEYSTORE_PASSWORD"
+          [ -z "$KEY_ALIAS" ] && MISSING_SECRETS="${MISSING_SECRETS} KEY_ALIAS"
+          [ -z "$KEY_PASSWORD" ] && MISSING_SECRETS="${MISSING_SECRETS} KEY_PASSWORD"
+
+          if [ -n "$MISSING_SECRETS" ]; then
+            echo "::error::Missing required signing secret(s):${MISSING_SECRETS}. Release build aborted to prevent signature mismatch or unsigned APK."
+            exit 1
+          fi
+
+          TEMP_KEYSTORE_PATH="${RUNNER_TEMP}/alwaqza-store-release.jks"
+          echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$TEMP_KEYSTORE_PATH"
+          chmod 600 "$TEMP_KEYSTORE_PATH"
+
+          if [ ! -s "$TEMP_KEYSTORE_PATH" ]; then
+            echo "::error::Decoded keystore file is empty or invalid!"
+            exit 1
+          fi
+
+          echo "Inspecting original keystore certificate for alias '${KEY_ALIAS}'..."
+          KEYTOOL_OUTPUT=$(keytool -list -v -keystore "$TEMP_KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1) || {
+            echo "::error::Failed to read keystore! Verify KEYSTORE_PASSWORD and KEY_ALIAS."
+            rm -f "$TEMP_KEYSTORE_PATH"
+            exit 1
+          }
+
+          ACTUAL_SHA1=$(echo "$KEYTOOL_OUTPUT" | grep -i "SHA1:" | head -n 1 | sed -e 's/.*SHA1://I' | tr -d ' :' | tr '[:lower:]' '[:upper:]')
+          ACTUAL_SHA256=$(echo "$KEYTOOL_OUTPUT" | grep -i "SHA256:" | head -n 1 | sed -e 's/.*SHA256://I' | tr -d ' :' | tr '[:lower:]' '[:upper:]')
+
+          if [ -z "$ACTUAL_SHA1" ] || [ -z "$ACTUAL_SHA256" ]; then
+            echo "::error::Could not extract SHA-1 / SHA-256 fingerprints from keystore."
+            rm -f "$TEMP_KEYSTORE_PATH"
+            exit 1
+          fi
+
+          echo "Keystore Alias:      $KEY_ALIAS"
+          echo "Certificate SHA-1:   $ACTUAL_SHA1"
+          echo "Certificate SHA-256: $ACTUAL_SHA256"
+
+          # Mandatory check against original SHA-1 registered in google-services.json
+          NORMALIZED_EXPECTED_SHA1=$(echo "$EXPECTED_RELEASE_CERT_SHA1" | tr -d ' :' | tr '[:lower:]' '[:upper:]')
+          if [ "$ACTUAL_SHA1" != "$NORMALIZED_EXPECTED_SHA1" ]; then
+            echo "::error::CRITICAL: Keystore SHA-1 (${ACTUAL_SHA1}) does NOT match original installed certificate SHA-1 (${NORMALIZED_EXPECTED_SHA1}) from google-services.json! Refusing to replace signing key."
+            rm -f "$TEMP_KEYSTORE_PATH"
+            exit 1
+          fi
+          echo "Verified: Keystore SHA-1 matches original app certificate."
+
+          if [ -n "$EXPECTED_RELEASE_CERT_SHA256" ]; then
+            NORMALIZED_EXPECTED_SHA256=$(echo "$EXPECTED_RELEASE_CERT_SHA256" | tr -d ' :' | tr '[:lower:]' '[:upper:]')
+            if [ "$ACTUAL_SHA256" != "$NORMALIZED_EXPECTED_SHA256" ]; then
+              echo "::error::CRITICAL: Keystore SHA-256 (${ACTUAL_SHA256}) does NOT match EXPECTED_RELEASE_CERT_SHA256 (${NORMALIZED_EXPECTED_SHA256})!"
+              rm -f "$TEMP_KEYSTORE_PATH"
+              exit 1
+            fi
+            echo "Verified: Keystore SHA-256 matches EXPECTED_RELEASE_CERT_SHA256."
+          fi
+
+          echo "RELEASE_KEYSTORE_PATH=${TEMP_KEYSTORE_PATH}" >> $GITHUB_ENV
+          echo "KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> $GITHUB_ENV
+          echo "KEY_ALIAS=${KEY_ALIAS}" >> $GITHUB_ENV
+          echo "KEY_PASSWORD=${KEY_PASSWORD}" >> $GITHUB_ENV
+          echo "KEYSTORE_CERT_SHA1=${ACTUAL_SHA1}" >> $GITHUB_ENV
+          echo "KEYSTORE_CERT_SHA256=${ACTUAL_SHA256}" >> $GITHUB_ENV
+          echo "IS_RELEASE_SIGNING_READY=true" >> $GITHUB_ENV
+
+      # -------------------------------------------------------------
+      # 3. Download Previous Released APK (if available) for Direct Update Comparison
+      # -------------------------------------------------------------
+      - name: Fetch Previous Release APK for Comparison
+        if: ${{ steps.build_config.outputs.is_release == 'true' && steps.resolve_version.outputs.latest_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LATEST_TAG="${{ steps.resolve_version.outputs.latest_tag }}"
+          echo "Checking previous GitHub Release '${LATEST_TAG}' for baseline APK..."
+          mkdir -p "${RUNNER_TEMP}/prev-release"
+          if gh release download "$LATEST_TAG" --pattern "*.apk" --dir "${RUNNER_TEMP}/prev-release" 2>/dev/null; then
+            PREV_APK=$(ls "${RUNNER_TEMP}/prev-release/"*.apk 2>/dev/null | head -n 1 || true)
+            if [ -n "$PREV_APK" ] && [ -f "$PREV_APK" ]; then
+              echo "PREV_RELEASE_APK=${PREV_APK}" >> $GITHUB_ENV
+              echo "Downloaded previous release APK: $PREV_APK"
+            fi
+          else
+            echo "No previous release APK asset found for tag '${LATEST_TAG}'; proceeding with keystore & metadata verification."
+          fi
+
+      # -------------------------------------------------------------
+      # 4. Install Dependencies & Build Web Assets
+      # -------------------------------------------------------------
       - name: Install Dependencies
         run: |
           rm -rf ~/.npm/_npx
@@ -86,182 +259,182 @@ jobs:
       - name: Sync Web Assets to Capacitor Android
         run: npx --no-install cap sync android
 
-      - name: Set up Java JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: 21
-
       - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v3
 
-      - name: Grant Execute Permission for Gradlew
-        run: chmod +x android/gradlew
+      - name: Grant Execute Permission for Gradlew & Scripts
+        run: |
+          chmod +x android/gradlew
+          chmod +x scripts/verify-apk-update.sh
 
       # -------------------------------------------------------------
-      # 1. Setup Keystore & Verify SHA-256 Fingerprint
+      # 5. Build APK & AAB
       # -------------------------------------------------------------
-      - name: Setup Keystore & Verify SHA-256 Fingerprint
-        id: prepare_keystore
+      - name: Build Debug APK (Verification / Manual Debug Mode Only)
+        if: ${{ steps.build_config.outputs.effective_mode != 'release' && github.event.inputs.build_type != 'aab_only' }}
+        working-directory: ./android
+        run: |
+          ./gradlew assembleDebug \
+            -PAPP_VERSION_CODE="${{ env.ANDROID_VERSION_CODE }}" \
+            -PAPP_VERSION_NAME="${{ env.ANDROID_VERSION_NAME }}" \
+            --stacktrace
+
+      - name: Build Signed Release APK
+        if: ${{ steps.build_config.outputs.is_release == 'true' && github.event.inputs.build_type != 'aab_only' }}
+        working-directory: ./android
+        run: |
+          ./gradlew assembleRelease \
+            -PAPP_VERSION_CODE="${{ env.ANDROID_VERSION_CODE }}" \
+            -PAPP_VERSION_NAME="${{ env.ANDROID_VERSION_NAME }}" \
+            --stacktrace
+
+      - name: Build Signed Release AAB (Google Play)
+        if: ${{ steps.build_config.outputs.is_release == 'true' && github.event.inputs.build_type != 'apk_only' }}
+        working-directory: ./android
+        run: |
+          ./gradlew bundleRelease \
+            -PAPP_VERSION_CODE="${{ env.ANDROID_VERSION_CODE }}" \
+            -PAPP_VERSION_NAME="${{ env.ANDROID_VERSION_NAME }}" \
+            --stacktrace
+
+      # -------------------------------------------------------------
+      # 6. Pre-Publish APK & AAB Update Compatibility Verification
+      # -------------------------------------------------------------
+      - name: Stage & Verify Release APK / AAB Before Publishing
+        if: ${{ steps.build_config.outputs.is_release == 'true' }}
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'alwaqza-store' }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
           EXPECTED_RELEASE_CERT_SHA256: ${{ secrets.EXPECTED_RELEASE_CERT_SHA256 || secrets.ANDROID_EXPECTED_RELEASE_CERT_SHA256 }}
         run: |
-          echo "Checking release signing secrets..."
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "Signing secrets detected. Initializing secure signing environment..."
-            
-            # Temporary secure path outside the repository workspace
-            TEMP_KEYSTORE_PATH="${RUNNER_TEMP}/alwaqza-store-release.jks"
-            
-            # Decode base64 to temporary keystore file
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$TEMP_KEYSTORE_PATH"
-            chmod 600 "$TEMP_KEYSTORE_PATH"
-            
-            # Verify file exists and has size
-            if [ ! -s "$TEMP_KEYSTORE_PATH" ]; then
-              echo "::error::Decoded keystore file is empty or invalid!"
-              exit 1
-            fi
+          mkdir -p dist-android/apk dist-android/aab
 
-            # Read keystore certificate fingerprints using keytool
-            echo "Verifying keystore certificate and aliases..."
-            KEYTOOL_OUTPUT=$(keytool -list -v -keystore "$TEMP_KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1) || {
-              echo "::error::Failed to read keystore! Please verify KEYSTORE_PASSWORD and KEY_ALIAS."
-              exit 1
-            }
-
-            # Extract SHA-1 and SHA-256 fingerprints
-            ACTUAL_SHA1=$(echo "$KEYTOOL_OUTPUT" | grep -i "SHA1:" | head -n 1 | sed -e 's/.*SHA1://I' | tr -d ' :' | tr '[:lower:]' '[:upper:]')
-            ACTUAL_SHA256=$(echo "$KEYTOOL_OUTPUT" | grep -i "SHA256:" | head -n 1 | sed -e 's/.*SHA256://I' | tr -d ' :' | tr '[:lower:]' '[:upper:]')
-
-            echo "Keystore Alias: $KEY_ALIAS"
-            echo "Certificate SHA-1: $ACTUAL_SHA1"
-            echo "Certificate SHA-256: $ACTUAL_SHA256"
-
-            # Verify against expected SHA-256 if provided
-            if [ -n "$EXPECTED_RELEASE_CERT_SHA256" ]; then
-              NORMALIZED_EXPECTED=$(echo "$EXPECTED_RELEASE_CERT_SHA256" | tr -d ' :' | tr '[:lower:]' '[:upper:]')
-              if [ "$ACTUAL_SHA256" != "$NORMALIZED_EXPECTED" ]; then
-                echo "::error::SECURITY CRITICAL: Keystore SHA-256 does NOT match EXPECTED_RELEASE_CERT_SHA256!"
-                echo "::error::Expected: $NORMALIZED_EXPECTED"
-                echo "::error::Actual:   $ACTUAL_SHA256"
-                rm -f "$TEMP_KEYSTORE_PATH"
-                exit 1
-              fi
-              echo "Verified: SHA-256 fingerprint matches EXPECTED_RELEASE_CERT_SHA256."
-            else
-              echo "Notice: EXPECTED_RELEASE_CERT_SHA256 is not set in secrets; proceeding with verified keystore."
-            fi
-
-            # Set environment variables for subsequent Gradle steps
-            echo "RELEASE_KEYSTORE_PATH=${TEMP_KEYSTORE_PATH}" >> $GITHUB_ENV
-            echo "KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> $GITHUB_ENV
-            echo "KEY_ALIAS=${KEY_ALIAS}" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=${KEY_PASSWORD}" >> $GITHUB_ENV
-            echo "IS_RELEASE_SIGNING_READY=true" >> $GITHUB_ENV
-            echo "Signing environment ready for Gradle release build."
-          else
-            echo "Notice: Release signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_PASSWORD) not provided."
-            echo "Building unsigned release artifacts."
-            echo "IS_RELEASE_SIGNING_READY=false" >> $GITHUB_ENV
-          fi
-
-      # -------------------------------------------------------------
-      # 2. Build APK (Debug & Release)
-      # -------------------------------------------------------------
-      - name: Build Debug APK
-        if: ${{ github.event.inputs.build_type != 'aab_only' && github.event.inputs.build_mode != 'release' }}
-        working-directory: ./android
-        run: ./gradlew assembleDebug --stacktrace
-
-      - name: Build Release APK
-        if: ${{ github.event.inputs.build_type != 'aab_only' && github.event.inputs.build_mode != 'debug' }}
-        working-directory: ./android
-        run: ./gradlew assembleRelease --stacktrace
-
-      # -------------------------------------------------------------
-      # 3. Build AAB (App Bundle for Google Play)
-      # -------------------------------------------------------------
-      - name: Build Release AAB (Android App Bundle)
-        if: ${{ github.event.inputs.build_type != 'apk_only' }}
-        working-directory: ./android
-        run: ./gradlew bundleRelease --stacktrace
-
-      - name: Build Debug AAB
-        if: ${{ github.event.inputs.build_type != 'apk_only' && github.event.inputs.build_mode == 'debug' }}
-        working-directory: ./android
-        run: ./gradlew bundleDebug --stacktrace
-
-      # -------------------------------------------------------------
-      # 4. Verify Signed Artifacts
-      # -------------------------------------------------------------
-      - name: Verify Signed APK & AAB
-        if: ${{ env.IS_RELEASE_SIGNING_READY == 'true' }}
-        run: |
-          echo "Verifying generated release artifacts signature..."
+          STAGED_APK=""
           if ls android/app/build/outputs/apk/release/*-release.apk 1> /dev/null 2>&1; then
-            APK_FILE=$(ls android/app/build/outputs/apk/release/*-release.apk | head -n 1)
-            echo "Verifying APK: $APK_FILE"
-            jarsigner -verify -verbose -certs "$APK_FILE" | grep -i "CN=" | head -n 2 || true
+            RAW_APK=$(ls android/app/build/outputs/apk/release/*-release.apk | head -n 1)
+            STAGED_APK="dist-android/apk/AlWaqza-Store-v${ANDROID_VERSION_NAME}-vc${ANDROID_VERSION_CODE}-release.apk"
+            cp "$RAW_APK" "$STAGED_APK"
           fi
+
+          STAGED_AAB=""
           if ls android/app/build/outputs/bundle/release/*-release.aab 1> /dev/null 2>&1; then
-            AAB_FILE=$(ls android/app/build/outputs/bundle/release/*-release.aab | head -n 1)
-            echo "Verifying AAB: $AAB_FILE"
-            jarsigner -verify -verbose -certs "$AAB_FILE" | grep -i "CN=" | head -n 2 || true
+            RAW_AAB=$(ls android/app/build/outputs/bundle/release/*-release.aab | head -n 1)
+            STAGED_AAB="dist-android/aab/AlWaqza-Store-v${ANDROID_VERSION_NAME}-vc${ANDROID_VERSION_CODE}-release.aab"
+            cp "$RAW_AAB" "$STAGED_AAB"
           fi
-          echo "Artifacts signature verified."
+
+          if [ -n "$STAGED_APK" ]; then
+            bash scripts/verify-apk-update.sh "$STAGED_APK" "$STAGED_AAB" "${PREV_RELEASE_APK:-}"
+          elif [ -n "$STAGED_AAB" ]; then
+            echo "AAB-only build: verifying AAB signature..."
+            jarsigner -verify -verbose -certs "$STAGED_AAB" | grep -qi "jar verified"
+          else
+            echo "::error::No Release APK or Release AAB was generated!"
+            exit 1
+          fi
+
+          echo "STAGED_RELEASE_APK=${STAGED_APK}" >> $GITHUB_ENV
+          echo "STAGED_RELEASE_AAB=${STAGED_AAB}" >> $GITHUB_ENV
 
       # -------------------------------------------------------------
-      # 5. Secure Cleanup of Temporary Keystore
+      # 7. Secure Cleanup of Temporary Keystore
       # -------------------------------------------------------------
       - name: Secure Cleanup Keystore
         if: always()
         run: |
-          if [ -n "$RELEASE_KEYSTORE_PATH" ] && [ -f "$RELEASE_KEYSTORE_PATH" ]; then
+          if [ -n "${RELEASE_KEYSTORE_PATH:-}" ] && [ -f "${RELEASE_KEYSTORE_PATH:-}" ]; then
             echo "Securely removing temporary release keystore from runner..."
             shred -u "$RELEASE_KEYSTORE_PATH" 2>/dev/null || rm -f "$RELEASE_KEYSTORE_PATH"
             echo "Cleanup complete."
           fi
 
       # -------------------------------------------------------------
-      # 6. Upload Artifacts
+      # 8. Upload Verified Artifacts
       # -------------------------------------------------------------
-      - name: Upload Debug APK Artifact
-        if: ${{ hashFiles('android/app/build/outputs/apk/debug/*.apk') != '' }}
+      - name: Upload Release APK Artifact
+        if: ${{ steps.build_config.outputs.is_release == 'true' && hashFiles('dist-android/apk/*.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlWaqza-Store-APK-Release
+          path: dist-android/apk/*.apk
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload Release AAB Artifact (Google Play Store)
+        if: ${{ steps.build_config.outputs.is_release == 'true' && hashFiles('dist-android/aab/*.aab') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlWaqza-Store-AAB-Release-GooglePlay
+          path: dist-android/aab/*.aab
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload Debug APK Artifact (Explicit Debug Mode Only)
+        if: ${{ steps.build_config.outputs.effective_mode != 'release' && hashFiles('android/app/build/outputs/apk/debug/*.apk') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: AlWaqza-Store-APK-Debug
           path: android/app/build/outputs/apk/debug/*.apk
-          retention-days: 30
+          retention-days: 14
           if-no-files-found: ignore
 
-      - name: Upload Release APK Artifact
-        if: ${{ hashFiles('android/app/build/outputs/apk/release/*.apk') != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: AlWaqza-Store-APK-Release
-          path: android/app/build/outputs/apk/release/*.apk
-          retention-days: 30
-          if-no-files-found: ignore
+      # -------------------------------------------------------------
+      # 9. Record Successful Build Version (Git Tag & GitHub Release)
+      # -------------------------------------------------------------
+      - name: Publish Release Tag & GitHub Release (Lock Monotonic Version)
+        if: ${{ success() && steps.build_config.outputs.is_release == 'true' && github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_NAME="${ANDROID_RELEASE_TAG}"
+          echo "Recording successful release tag: ${TAG_NAME}"
 
-      - name: Upload Release AAB Artifact (Google Play Store)
-        if: ${{ hashFiles('android/app/build/outputs/bundle/release/*.aab') != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: AlWaqza-Store-AAB-Release-GooglePlay
-          path: android/app/build/outputs/bundle/release/*.aab
-          retention-days: 30
-          if-no-files-found: ignore
+          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            echo "::error::Tag '${TAG_NAME}' already exists! Refusing to overwrite version sequence."
+            exit 1
+          fi
 
-      - name: Upload Debug AAB Artifact
-        if: ${{ hashFiles('android/app/build/outputs/bundle/debug/*.aab') != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: AlWaqza-Store-AAB-Debug
-          path: android/app/build/outputs/bundle/debug/*.aab
-          retention-days: 30
-          if-no-files-found: ignore
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "$TAG_NAME" -m "Al-Waqza Store Android v${ANDROID_VERSION_NAME} (versionCode ${ANDROID_VERSION_CODE})"
+          git push origin "$TAG_NAME" || {
+            echo "::error::Failed to push tag '${TAG_NAME}'. Please enable 'Read and write permissions' under GitHub Repository > Settings > Actions > General > Workflow permissions."
+            exit 1
+          }
+
+          ASSETS=()
+          [ -n "${STAGED_RELEASE_APK:-}" ] && [ -f "${STAGED_RELEASE_APK:-}" ] && ASSETS+=("${STAGED_RELEASE_APK}")
+          [ -n "${STAGED_RELEASE_AAB:-}" ] && [ -f "${STAGED_RELEASE_AAB:-}" ] && ASSETS+=("${STAGED_RELEASE_AAB}")
+
+          RELEASE_NOTES=$(cat <<EOF
+          ## متجر الوقزة - إصدار أندرويد v${ANDROID_VERSION_NAME} (Build ${ANDROID_VERSION_CODE})
+
+          - **اسم الحزمة (Package Name):** \`${ANDROID_PACKAGE_NAME}\`
+          - **رقم الإصدار (versionCode):** \`${PREV_VERSION_CODE}\` ← **\`${ANDROID_VERSION_CODE}\`**
+          - **نسخة الإصدار (versionName):** \`${PREV_VERSION_NAME}\` ← **\`${ANDROID_VERSION_NAME}\`**
+          - **بصمة شهادة التوقيع (SHA-1):** \`${VERIFIED_APK_CERT_SHA1:-${KEYSTORE_CERT_SHA1}}\`
+          - **بصمة شهادة التوقيع (SHA-256):** \`${VERIFIED_APK_CERT_SHA256:-${KEYSTORE_CERT_SHA256}}\`
+          - **حالة التحديث المباشر:** تم التحقق بنجاح — قابل للتثبيت فوق النسخة السابقة مع الحفاظ على بيانات التطبيق.
+          EOF
+          )
+
+          gh release create "$TAG_NAME" \
+            "${ASSETS[@]}" \
+            --title "متجر الوقزة v${ANDROID_VERSION_NAME} (Build ${ANDROID_VERSION_CODE})" \
+            --notes "$RELEASE_NOTES"
+
+      - name: Write Build & Verification Summary
+        if: ${{ success() && steps.build_config.outputs.is_release == 'true' }}
+        run: |
+          {
+            echo "### ✅ Al-Waqza Store Android Release Verified"
+            echo ""
+            echo "| Property | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Package Name** | \`${ANDROID_PACKAGE_NAME}\` |"
+            echo "| **versionCode** | \`${PREV_VERSION_CODE}\` → **\`${ANDROID_VERSION_CODE}\`** |"
+            echo "| **versionName (SemVer)** | \`${PREV_VERSION_NAME}\` → **\`${ANDROID_VERSION_NAME}\`** |"
+            echo "| **Release Tag** | \`${ANDROID_RELEASE_TAG}\` |"
+            echo "| **Signer SHA-1** | \`${VERIFIED_APK_CERT_SHA1:-${KEYSTORE_CERT_SHA1}}\` |"
+            echo "| **Signer SHA-256** | \`${VERIFIED_APK_CERT_SHA256:-${KEYSTORE_CERT_SHA256}}\` |"
+            echo "| **In-Place Update Ready** | Yes (Verified with \`aapt2\` & \`apksigner\`) |"
+          } >> "$GITHUB_STEP_SUMMARY"
