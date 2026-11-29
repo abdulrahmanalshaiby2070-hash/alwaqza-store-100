@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.server-data/
+*.jks
+*.keystore
+keystore.properties
+!keystore.properties.example

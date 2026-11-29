@@ -1,0 +1,6 @@
+{
+  "name": "متجر الوقزة | AL-WAQZA STORE",
+  "description": "متجر تسوق إلكتروني متكامل - اخترها... ونحن نوصلها! تسوق آلاف المنتجات وخدمة حصرية لتوفير المنتجات من الروابط والمواقع الخارجية مع لوحة تحكم إدارية متكاملة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,385 @@
+{
+  "entities": {
+    "User": {
+      "title": "User Profile",
+      "description": "User account and profile information",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 256 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["customer", "staff", "admin"], "maxLength": 32 },
+        "governorate": { "type": "string", "maxLength": 64 },
+        "city": { "type": "string", "maxLength": 64 },
+        "address": { "type": "string", "maxLength": 512 },
+        "photoURL": { "type": "string", "maxLength": 262144 },
+        "favoriteIds": { "type": "array" },
+        "cartItems": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "email", "role"]
+    },
+    "Admin": {
+      "title": "Admin Record",
+      "description": "Designated super admin record",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 256 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin"], "maxLength": 16 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "email", "role"]
+    },
+    "SavedAddress": {
+      "title": "Saved Address",
+      "description": "Customer saved shipping address",
+      "type": "object",
+      "properties": {
+        "label": { "type": "string", "maxLength": 64 },
+        "recipientName": { "type": "string", "maxLength": 128 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "governorate": { "type": "string", "maxLength": 64 },
+        "city": { "type": "string", "maxLength": 64 },
+        "area": { "type": "string", "maxLength": 128 },
+        "address": { "type": "string", "maxLength": 512 },
+        "isDefault": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["label", "recipientName", "phone", "governorate", "city", "address"]
+    },
+    "StaffMember": {
+      "title": "Staff Member",
+      "description": "Store employee account with granular RBAC permissions",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 256 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["staff", "admin"], "maxLength": 32 },
+        "permissions": { "type": "array" },
+        "active": { "type": "boolean" },
+        "addedBy": { "type": "string", "maxLength": 256 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "email", "displayName", "role", "permissions", "active"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Store product details",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 256 },
+        "description": { "type": "string", "maxLength": 4096 },
+        "price": { "type": "number" },
+        "originalPrice": { "type": "number" },
+        "costPrice": { "type": "number" },
+        "discountPercentage": { "type": "number" },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 128 },
+        "brand": { "type": "string", "maxLength": 128 },
+        "sellerName": { "type": "string", "maxLength": 128 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "images": { "type": "array" },
+        "featured": { "type": "boolean" },
+        "bestSeller": { "type": "boolean" },
+        "latest": { "type": "boolean" },
+        "inStock": { "type": "boolean" },
+        "stockCount": { "type": "number" },
+        "salesCount": { "type": "number" },
+        "colors": { "type": "array" },
+        "sizes": { "type": "array" },
+        "specifications": { "type": "array" },
+        "rating": { "type": "number" },
+        "reviewsCount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["name", "price", "categoryId", "inStock"]
+    },
+    "ProductReview": {
+      "title": "Product Review",
+      "description": "Customer review for a product",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 128 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 1024 },
+        "imageUrl": { "type": "string", "maxLength": 262144 },
+        "verifiedPurchase": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "userName", "rating", "comment"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Product category",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 512 },
+        "image": { "type": "string", "maxLength": 262144 },
+        "icon": { "type": "string", "maxLength": 64 },
+        "order": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["name", "order", "active"]
+    },
+    "DeliveryZone": {
+      "title": "Delivery Zone",
+      "description": "Governorate or city delivery zone and shipping fee",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 128 },
+        "shippingFee": { "type": "number" },
+        "estimatedDays": { "type": "string", "maxLength": 64 },
+        "active": { "type": "boolean" },
+        "order": { "type": "number" }
+      },
+      "required": ["name", "shippingFee", "active", "order"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Promotional discount coupon",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["percentage", "fixed", "free_shipping"], "maxLength": 32 },
+        "value": { "type": "number" },
+        "minOrderAmount": { "type": "number" },
+        "maxUses": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 256 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["code", "type", "value", "active"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer purchase order",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 128 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "governorate": { "type": "string", "maxLength": 64 },
+        "city": { "type": "string", "maxLength": 64 },
+        "area": { "type": "string", "maxLength": 128 },
+        "address": { "type": "string", "maxLength": 512 },
+        "notes": { "type": "string", "maxLength": 1024 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "couponCode": { "type": "string", "maxLength": 64 },
+        "shippingCost": { "type": "number" },
+        "deliveryZoneId": { "type": "string", "maxLength": 128 },
+        "deliveryZoneName": { "type": "string", "maxLength": 128 },
+        "total": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cod", "bank_transfer", "online_payment"], "maxLength": 64 },
+        "paymentStatus": { "type": "string", "enum": ["pending", "paid", "cod"], "maxLength": 32 },
+        "paymentReference": { "type": "string", "maxLength": 256 },
+        "stockDeducted": { "type": "boolean" },
+        "status": {
+          "type": "string",
+          "enum": ["new", "under_review", "confirmed", "processing", "shipped", "delivered", "cancelled"],
+          "maxLength": 64
+        },
+        "adminNotes": { "type": "string", "maxLength": 1024 },
+        "trackingNumber": { "type": "string", "maxLength": 128 },
+        "shippingCompany": { "type": "string", "maxLength": 128 },
+        "estimatedDeliveryDate": { "type": "string", "maxLength": 64 },
+        "returnStatus": { "type": "string", "enum": ["none", "requested", "approved", "rejected", "refunded"], "maxLength": 32 },
+        "returnReason": { "type": "string", "maxLength": 512 },
+        "returnRequestedAt": { "type": "string", "maxLength": 64 },
+        "refundNotes": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["orderNumber", "userId", "customerName", "customerPhone", "items", "subtotal", "shippingCost", "total", "status", "paymentMethod"]
+    },
+    "ProductRequest": {
+      "title": "External Product Request",
+      "description": "Customer request to source product from external link",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 128 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "productUrl": { "type": "string", "maxLength": 2048 },
+        "productName": { "type": "string", "maxLength": 256 },
+        "quantity": { "type": "number" },
+        "colorOrSize": { "type": "string", "maxLength": 128 },
+        "imageUrl": { "type": "string", "maxLength": 262144 },
+        "notes": { "type": "string", "maxLength": 1024 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "new",
+            "under_review",
+            "price_quoted",
+            "waiting_approval",
+            "customer_approved",
+            "sourcing",
+            "completed",
+            "unavailable",
+            "cancelled"
+          ],
+          "maxLength": 64
+        },
+        "quotedPrice": { "type": "number" },
+        "quotedShipping": { "type": "number" },
+        "estimatedDays": { "type": "string", "maxLength": 64 },
+        "adminNotes": { "type": "string", "maxLength": 1024 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "productUrl", "status", "customerName", "customerPhone"]
+    },
+    "Banner": {
+      "title": "Marketing Banner",
+      "description": "Homepage promo banner",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 256 },
+        "subtitle": { "type": "string", "maxLength": 512 },
+        "imageUrl": { "type": "string", "maxLength": 393216 },
+        "linkType": { "type": "string", "enum": ["category", "product", "request_link", "external"], "maxLength": 64 },
+        "targetId": { "type": "string", "maxLength": 256 },
+        "badge": { "type": "string", "maxLength": 64 },
+        "active": { "type": "boolean" },
+        "order": { "type": "number" }
+      },
+      "required": ["title", "imageUrl", "active", "order"]
+    },
+    "StoreSettings": {
+      "title": "Store Settings",
+      "description": "Global store configuration and operational details",
+      "type": "object",
+      "properties": {
+        "storeName": { "type": "string", "maxLength": 128 },
+        "storeSlogan": { "type": "string", "maxLength": 256 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "whatsapp": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 128 },
+        "defaultShippingCost": { "type": "number" },
+        "freeShippingThreshold": { "type": "number" },
+        "exchangePolicy": { "type": "string", "maxLength": 4096 },
+        "privacyPolicy": { "type": "string", "maxLength": 4096 },
+        "terms": { "type": "string", "maxLength": 4096 },
+        "aboutUs": { "type": "string", "maxLength": 4096 },
+        "bankAccountDetails": { "type": "string", "maxLength": 1024 },
+        "enableCod": { "type": "boolean" },
+        "enableBankTransfer": { "type": "boolean" },
+        "enableOnlinePayment": { "type": "boolean" },
+        "onlinePaymentInstructions": { "type": "string", "maxLength": 1024 },
+        "announcementText": { "type": "string", "maxLength": 256 },
+        "showAnnouncementBar": { "type": "boolean" },
+        "showDealsSection": { "type": "boolean" },
+        "showBestSellersSection": { "type": "boolean" },
+        "showLatestSection": { "type": "boolean" },
+        "showFeaturedSection": { "type": "boolean" },
+        "showSourcingSection": { "type": "boolean" }
+      },
+      "required": ["storeName", "phone"]
+    },
+    "Notification": {
+      "title": "Store Notification",
+      "description": "Broadcast or user-targeted notification",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 256 },
+        "message": { "type": "string", "maxLength": 1024 },
+        "type": { "type": "string", "enum": ["order", "request", "promo", "system"], "maxLength": 32 },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "link": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["title", "message", "type", "targetUserId"]
+    },
+    "ContactMessage": {
+      "title": "Contact Message",
+      "description": "Customer inquiry submitted via Contact Us page",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "message": { "type": "string", "maxLength": 2048 },
+        "status": { "type": "string", "enum": ["new", "resolved"], "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["name", "phone", "message", "status"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "User profile data"
+    },
+    "/users/{userId}/addresses/{addressId}": {
+      "schema": { "$ref": "#/entities/SavedAddress" },
+      "description": "Customer saved delivery addresses"
+    },
+    "/staff/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffMember" },
+      "description": "Store staff accounts and granular RBAC permissions"
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/Admin" },
+      "description": "Designated administrator records"
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Products catalog"
+    },
+    "/products/{productId}/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/ProductReview" },
+      "description": "Product customer reviews"
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Product categories"
+    },
+    "/delivery_zones/{zoneId}": {
+      "schema": { "$ref": "#/entities/DeliveryZone" },
+      "description": "Delivery zones and shipping costs"
+    },
+    "/coupons/{couponId}": {
+      "schema": { "$ref": "#/entities/Coupon" },
+      "description": "Discount coupons"
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer orders"
+    },
+    "/product_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/ProductRequest" },
+      "description": "Requests to source items from external URLs"
+    },
+    "/banners/{bannerId}": {
+      "schema": { "$ref": "#/entities/Banner" },
+      "description": "Marketing promo banners"
+    },
+    "/store_settings/{settingsId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Store settings and configurations"
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Targeted and broadcast notifications"
+    },
+    "/contact_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ContactMessage" },
+      "description": "Customer support inquiries"
+    }
+  }
+}

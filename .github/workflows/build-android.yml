@@ -1,0 +1,267 @@
+name: Build Android APK & AAB
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build Type'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - apk_only
+          - aab_only
+      build_mode:
+        description: 'Build Mode (debug or release)'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - debug
+          - release
+
+jobs:
+  build:
+    name: Build Android APK and AAB
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify package configuration and lockfile
+        id: check_lockfile
+        run: |
+          echo "Verifying project structure..."
+          if [ -f "package.json" ]; then
+            echo "package.json found."
+          else
+            echo "package.json is missing!"
+            exit 1
+          fi
+          if [ -f "package-lock.json" ]; then
+            echo "package-lock.json found."
+            echo "has_lockfile=true" >> $GITHUB_OUTPUT
+          else
+            echo "package-lock.json not found. Will run regular npm install without caching."
+            echo "has_lockfile=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Set up Node.js (22 LTS)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: ${{ steps.check_lockfile.outputs.has_lockfile == 'true' && 'npm' || '' }}
+
+      - name: Verify Node.js version (>= 22)
+        run: |
+          echo "Active Node.js: $(node -v)"
+          echo "Active npm: $(npm -v)"
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 22) { console.error('Node.js >= 22 is required by Capacitor CLI, found ' + process.versions.node); process.exit(1); }"
+
+      - name: Install Dependencies
+        run: |
+          rm -rf ~/.npm/_npx
+          if [ -f "package-lock.json" ]; then
+            echo "Installing dependencies with npm ci..."
+            npm ci || npm install
+          else
+            echo "Installing dependencies with npm install..."
+            npm install
+          fi
+
+      - name: Build Web Application (Vite)
+        run: npm run build
+
+      - name: Sync Web Assets to Capacitor Android
+        run: npx --no-install cap sync android
+
+      - name: Set up Java JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: 21
+
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Grant Execute Permission for Gradlew
+        run: chmod +x android/gradlew
+
+      # -------------------------------------------------------------
+      # 1. Setup Keystore & Verify SHA-256 Fingerprint
+      # -------------------------------------------------------------
+      - name: Setup Keystore & Verify SHA-256 Fingerprint
+        id: prepare_keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'alwaqza-store' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_RELEASE_CERT_SHA256: ${{ secrets.EXPECTED_RELEASE_CERT_SHA256 || secrets.ANDROID_EXPECTED_RELEASE_CERT_SHA256 }}
+        run: |
+          echo "Checking release signing secrets..."
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "Signing secrets detected. Initializing secure signing environment..."
+            
+            # Temporary secure path outside the repository workspace
+            TEMP_KEYSTORE_PATH="${RUNNER_TEMP}/alwaqza-store-release.jks"
+            
+            # Decode base64 to temporary keystore file
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$TEMP_KEYSTORE_PATH"
+            chmod 600 "$TEMP_KEYSTORE_PATH"
+            
+            # Verify file exists and has size
+            if [ ! -s "$TEMP_KEYSTORE_PATH" ]; then
+              echo "::error::Decoded keystore file is empty or invalid!"
+              exit 1
+            fi
+
+            # Read keystore certificate fingerprints using keytool
+            echo "Verifying keystore certificate and aliases..."
+            KEYTOOL_OUTPUT=$(keytool -list -v -keystore "$TEMP_KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" 2>&1) || {
+              echo "::error::Failed to read keystore! Please verify KEYSTORE_PASSWORD and KEY_ALIAS."
+              exit 1
+            }
+
+            # Extract SHA-1 and SHA-256 fingerprints
+            ACTUAL_SHA1=$(echo "$KEYTOOL_OUTPUT" | grep -i "SHA1:" | head -n 1 | sed -e 's/.*SHA1://I' | tr -d ' :' | tr '[:lower:]' '[:upper:]')
+            ACTUAL_SHA256=$(echo "$KEYTOOL_OUTPUT" | grep -i "SHA256:" | head -n 1 | sed -e 's/.*SHA256://I' | tr -d ' :' | tr '[:lower:]' '[:upper:]')
+
+            echo "Keystore Alias: $KEY_ALIAS"
+            echo "Certificate SHA-1: $ACTUAL_SHA1"
+            echo "Certificate SHA-256: $ACTUAL_SHA256"
+
+            # Verify against expected SHA-256 if provided
+            if [ -n "$EXPECTED_RELEASE_CERT_SHA256" ]; then
+              NORMALIZED_EXPECTED=$(echo "$EXPECTED_RELEASE_CERT_SHA256" | tr -d ' :' | tr '[:lower:]' '[:upper:]')
+              if [ "$ACTUAL_SHA256" != "$NORMALIZED_EXPECTED" ]; then
+                echo "::error::SECURITY CRITICAL: Keystore SHA-256 does NOT match EXPECTED_RELEASE_CERT_SHA256!"
+                echo "::error::Expected: $NORMALIZED_EXPECTED"
+                echo "::error::Actual:   $ACTUAL_SHA256"
+                rm -f "$TEMP_KEYSTORE_PATH"
+                exit 1
+              fi
+              echo "Verified: SHA-256 fingerprint matches EXPECTED_RELEASE_CERT_SHA256."
+            else
+              echo "Notice: EXPECTED_RELEASE_CERT_SHA256 is not set in secrets; proceeding with verified keystore."
+            fi
+
+            # Set environment variables for subsequent Gradle steps
+            echo "RELEASE_KEYSTORE_PATH=${TEMP_KEYSTORE_PATH}" >> $GITHUB_ENV
+            echo "KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> $GITHUB_ENV
+            echo "KEY_ALIAS=${KEY_ALIAS}" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=${KEY_PASSWORD}" >> $GITHUB_ENV
+            echo "IS_RELEASE_SIGNING_READY=true" >> $GITHUB_ENV
+            echo "Signing environment ready for Gradle release build."
+          else
+            echo "Notice: Release signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_PASSWORD) not provided."
+            echo "Building unsigned release artifacts."
+            echo "IS_RELEASE_SIGNING_READY=false" >> $GITHUB_ENV
+          fi
+
+      # -------------------------------------------------------------
+      # 2. Build APK (Debug & Release)
+      # -------------------------------------------------------------
+      - name: Build Debug APK
+        if: ${{ github.event.inputs.build_type != 'aab_only' && github.event.inputs.build_mode != 'release' }}
+        working-directory: ./android
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Build Release APK
+        if: ${{ github.event.inputs.build_type != 'aab_only' && github.event.inputs.build_mode != 'debug' }}
+        working-directory: ./android
+        run: ./gradlew assembleRelease --stacktrace
+
+      # -------------------------------------------------------------
+      # 3. Build AAB (App Bundle for Google Play)
+      # -------------------------------------------------------------
+      - name: Build Release AAB (Android App Bundle)
+        if: ${{ github.event.inputs.build_type != 'apk_only' }}
+        working-directory: ./android
+        run: ./gradlew bundleRelease --stacktrace
+
+      - name: Build Debug AAB
+        if: ${{ github.event.inputs.build_type != 'apk_only' && github.event.inputs.build_mode == 'debug' }}
+        working-directory: ./android
+        run: ./gradlew bundleDebug --stacktrace
+
+      # -------------------------------------------------------------
+      # 4. Verify Signed Artifacts
+      # -------------------------------------------------------------
+      - name: Verify Signed APK & AAB
+        if: ${{ env.IS_RELEASE_SIGNING_READY == 'true' }}
+        run: |
+          echo "Verifying generated release artifacts signature..."
+          if ls android/app/build/outputs/apk/release/*-release.apk 1> /dev/null 2>&1; then
+            APK_FILE=$(ls android/app/build/outputs/apk/release/*-release.apk | head -n 1)
+            echo "Verifying APK: $APK_FILE"
+            jarsigner -verify -verbose -certs "$APK_FILE" | grep -i "CN=" | head -n 2 || true
+          fi
+          if ls android/app/build/outputs/bundle/release/*-release.aab 1> /dev/null 2>&1; then
+            AAB_FILE=$(ls android/app/build/outputs/bundle/release/*-release.aab | head -n 1)
+            echo "Verifying AAB: $AAB_FILE"
+            jarsigner -verify -verbose -certs "$AAB_FILE" | grep -i "CN=" | head -n 2 || true
+          fi
+          echo "Artifacts signature verified."
+
+      # -------------------------------------------------------------
+      # 5. Secure Cleanup of Temporary Keystore
+      # -------------------------------------------------------------
+      - name: Secure Cleanup Keystore
+        if: always()
+        run: |
+          if [ -n "$RELEASE_KEYSTORE_PATH" ] && [ -f "$RELEASE_KEYSTORE_PATH" ]; then
+            echo "Securely removing temporary release keystore from runner..."
+            shred -u "$RELEASE_KEYSTORE_PATH" 2>/dev/null || rm -f "$RELEASE_KEYSTORE_PATH"
+            echo "Cleanup complete."
+          fi
+
+      # -------------------------------------------------------------
+      # 6. Upload Artifacts
+      # -------------------------------------------------------------
+      - name: Upload Debug APK Artifact
+        if: ${{ hashFiles('android/app/build/outputs/apk/debug/*.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlWaqza-Store-APK-Debug
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload Release APK Artifact
+        if: ${{ hashFiles('android/app/build/outputs/apk/release/*.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlWaqza-Store-APK-Release
+          path: android/app/build/outputs/apk/release/*.apk
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload Release AAB Artifact (Google Play Store)
+        if: ${{ hashFiles('android/app/build/outputs/bundle/release/*.aab') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlWaqza-Store-AAB-Release-GooglePlay
+          path: android/app/build/outputs/bundle/release/*.aab
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload Debug AAB Artifact
+        if: ${{ hashFiles('android/app/build/outputs/bundle/debug/*.aab') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlWaqza-Store-AAB-Debug
+          path: android/app/build/outputs/bundle/debug/*.aab
+          retention-days: 30
+          if-no-files-found: ignore

@@ -1,0 +1,9 @@
+{
+	"appId": "com.alwaqzastore.app",
+	"appName": "متجر الوقزة",
+	"webDir": "dist",
+	"server": {
+		"androidScheme": "https",
+		"cleartext": false
+	}
+}
