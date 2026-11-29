@@ -18,7 +18,19 @@ import {
   sendEmailVerification,
 } from 'firebase/auth';
 import { doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
-import { auth, googleProvider, db, ADMIN_EMAIL, logFirestoreError, OperationType } from '../lib/firebase';
+import {
+  auth,
+  googleProvider,
+  db,
+  ADMIN_EMAIL,
+  PRIMARY_SUPER_ADMIN_EMAIL,
+  LEGACY_ADMIN_EMAIL,
+  AUTHORIZED_ADMIN_EMAILS,
+  isPrimarySuperAdminEmail,
+  isAuthorizedAdminEmail,
+  logFirestoreError,
+  OperationType,
+} from '../lib/firebase';
 import {
   isNativeAndroidPlatform,
   isNativeGoogleAuthAvailable,
@@ -26,9 +38,10 @@ import {
   signInWithNativeGoogle,
   signOutNativeGoogle,
 } from '../lib/nativeGoogleAuth';
-import { UserProfile, StaffMember, StaffPermission } from '../types';
+import { UserProfile, UserRole, StaffMember, StaffPermission, AdminMember } from '../types';
 import {
   loginSuperAdmin,
+  loginSuperAdminWithFirebase,
   fetchSuperAdminSession,
   pingSuperAdminActivity,
   logoutSuperAdmin,
@@ -40,6 +53,8 @@ interface AuthContextType {
   currentUser: FirebaseUser | null;
   userProfile: UserProfile | null;
   staffRecord: StaffMember | null;
+  adminRecord: AdminMember | null;
+  isPrimarySuperAdmin: boolean;
   isSuperAdmin: boolean;
   isFirebaseAdminLinked: boolean;
   isStaff: boolean;
@@ -50,11 +65,12 @@ interface AuthContextType {
   remainingIdleSeconds: number | null;
   superAdminExpiredNotice: string | null;
   clearSuperAdminExpiredNotice: () => void;
+  loginSuperAdminWithFirebaseToken: (idToken?: string) => Promise<SuperAdminLoginResult>;
   loginSuperAdminWithPasscode: (passcode: string) => Promise<SuperAdminLoginResult>;
   logoutSuperAdminSession: () => Promise<void>;
   refreshSuperAdminSession: () => Promise<void>;
   loginWithGoogle: () => Promise<void>;
-  linkAdminGoogleAccount: () => Promise<void>;
+  linkAdminGoogleAccount: (preferredEmail?: string) => Promise<void>;
   loginWithEmail: (email: string, pass: string) => Promise<void>;
   registerWithEmail: (email: string, pass: string, name: string, phone?: string) => Promise<void>;
   loginAsGuest: () => Promise<void>;
@@ -82,6 +98,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [staffRecord, setStaffRecord] = useState<StaffMember | null>(null);
+  const [adminRecord, setAdminRecord] = useState<AdminMember | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Server-verified Super Admin session state
@@ -221,18 +238,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const userRef = doc(db, 'users', user.uid);
       const userSnap = await getDoc(userRef);
 
-      const isCloudAdminEmail = Boolean(
-        user.email &&
-          user.email.toLowerCase() === ADMIN_EMAIL.toLowerCase() &&
-          user.emailVerified
+      const isPrimaryEmail = Boolean(
+        user.email && isPrimarySuperAdminEmail(user.email) && user.emailVerified
       );
+      const isLegacyEmail = Boolean(
+        user.email && user.email.toLowerCase() === LEGACY_ADMIN_EMAIL.toLowerCase() && user.emailVerified
+      );
+
+      let expectedRole: UserRole = 'customer';
+      if (isPrimaryEmail) {
+        expectedRole = 'super_admin';
+      } else if (isLegacyEmail) {
+        expectedRole = 'admin';
+      }
 
       if (userSnap.exists()) {
         const data = userSnap.data() as UserProfile;
-        if (isCloudAdminEmail && data.role !== 'admin') {
+        if (expectedRole !== 'customer' && data.role !== expectedRole) {
           try {
-            await updateDoc(userRef, { role: 'admin', updatedAt: new Date().toISOString() });
-            data.role = 'admin';
+            await updateDoc(userRef, { role: expectedRole, updatedAt: new Date().toISOString() });
+            data.role = expectedRole;
           } catch {
             // ignore if offline
           }
@@ -242,10 +267,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const newProfile: UserProfile = {
           userId: user.uid,
           email: user.email || `guest_${user.uid.slice(0, 6)}@alwaqza.local`,
-          displayName: user.displayName || 'عميل متجر الوقزة',
+          displayName:
+            user.displayName ||
+            (isPrimaryEmail
+              ? 'المدير العام والمالك الأساسي'
+              : isLegacyEmail
+              ? 'المسؤول الإداري'
+              : 'عميل متجر الوقزة'),
           phoneNumber: user.phoneNumber || '',
           photoURL: user.photoURL || '',
-          role: isCloudAdminEmail ? 'admin' : 'customer',
+          role: expectedRole,
           favoriteIds: [],
           cartItems: [],
           createdAt: new Date().toISOString(),
@@ -254,6 +285,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await setDoc(userRef, newProfile);
         setUserProfile(newProfile);
       }
+
+      // Ensure /admins/{uid} doc exists and is active for the primary super admin
+      if (isPrimaryEmail) {
+        try {
+          const adminRef = doc(db, 'admins', user.uid);
+          const adminSnap = await getDoc(adminRef);
+          if (!adminSnap.exists()) {
+            await setDoc(adminRef, {
+              userId: user.uid,
+              email: user.email,
+              displayName: user.displayName || 'المدير العام والمالك الأساسي',
+              role: 'super_admin',
+              isPrimary: true,
+              active: true,
+              addedBy: 'system',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        } catch (err) {
+          console.warn('Admins record sync:', err);
+        }
+      }
     } catch (err) {
       console.warn('Error fetching or creating user profile:', err);
     }
@@ -261,16 +315,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let unsubscribeStaff: (() => void) | null = null;
+    let unsubscribeAdmin: (() => void) | null = null;
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (unsubscribeStaff) {
         unsubscribeStaff();
         unsubscribeStaff = null;
       }
+      if (unsubscribeAdmin) {
+        unsubscribeAdmin();
+        unsubscribeAdmin = null;
+      }
 
       setCurrentUser(user);
       if (user) {
         await fetchUserProfile(user);
+
+        // Auto-authenticate Super Admin session with the backend if verified primary super admin
+        if (!user.isAnonymous && isPrimarySuperAdminEmail(user.email) && user.emailVerified) {
+          try {
+            const idToken = await user.getIdToken();
+            loginSuperAdminWithFirebase(idToken).then((res) => {
+              if (res.ok && res.authenticated) {
+                lastActivityPingRef.current = Date.now();
+                applySessionState(true, res.idleExpiresAt, res.remainingIdleSeconds);
+              }
+            }).catch(() => {});
+          } catch (tokenErr) {
+            console.warn('Auto Firebase Super Admin token auth:', tokenErr);
+          }
+        }
 
         // Live listener on staff/{uid} for real-time RBAC enforcement
         if (!user.isAnonymous) {
@@ -287,12 +361,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setStaffRecord(null);
             }
           );
+
+          // Live listener on admins/{uid} for real-time admin status
+          unsubscribeAdmin = onSnapshot(
+            doc(db, 'admins', user.uid),
+            (snap) => {
+              if (snap.exists()) {
+                setAdminRecord({ id: snap.id, ...snap.data() } as AdminMember);
+              } else {
+                setAdminRecord(null);
+              }
+            },
+            () => {
+              setAdminRecord(null);
+            }
+          );
         } else {
           setStaffRecord(null);
+          setAdminRecord(null);
         }
       } else {
         setUserProfile(null);
         setStaffRecord(null);
+        setAdminRecord(null);
       }
       setLoading(false);
     });
@@ -300,6 +391,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       unsubscribe();
       if (unsubscribeStaff) unsubscribeStaff();
+      if (unsubscribeAdmin) unsubscribeAdmin();
     };
   }, []);
 
@@ -501,9 +593,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const linkAdminGoogleAccount = async () => {
+  const linkAdminGoogleAccount = async (preferredEmail?: string) => {
+    const targetEmail = (preferredEmail || PRIMARY_SUPER_ADMIN_EMAIL).toLowerCase();
     try {
-      if (currentUser && currentUser.email?.toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
+      if (currentUser && currentUser.email?.toLowerCase() !== targetEmail) {
         await signOutNativeGoogle();
         await signOut(auth);
       }
@@ -525,6 +618,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cred = await signInWithEmailAndPassword(auth, email.trim(), pass);
       if (cred.user) {
         await fetchUserProfile(cred.user);
+        if (isPrimarySuperAdminEmail(cred.user.email) && cred.user.emailVerified) {
+          const idToken = await cred.user.getIdToken(true);
+          loginSuperAdminWithFirebase(idToken).then((res) => {
+            if (res.ok && res.authenticated) {
+              lastActivityPingRef.current = Date.now();
+              applySessionState(true, res.idleExpiresAt, res.remainingIdleSeconds);
+            }
+          }).catch(() => {});
+        }
       }
     } catch (err) {
       console.error('Email sign in failed:', err);
@@ -588,7 +690,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const deleteCustomerAccount = async (currentPassword?: string) => {
     if (!currentUser) return;
-    if (superAdminAuthenticated) {
+    if (superAdminAuthenticated || isPrimarySuperAdminEmail(currentUser.email)) {
       throw new Error('لا يمكن حذف حساب المسؤول الرئيسي من واجهة المتجر.');
     }
     const usesPassword = currentUser.providerData.some((p) => p.providerId === 'password');
@@ -605,6 +707,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCurrentUser(null);
     setUserProfile(null);
     setStaffRecord(null);
+    setAdminRecord(null);
   };
 
   const resendVerificationEmail = async () => {
@@ -623,6 +726,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCurrentUser(null);
       setUserProfile(null);
       setStaffRecord(null);
+      setAdminRecord(null);
     } catch (err) {
       console.error('Sign out failed:', err);
     }
@@ -661,21 +765,66 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const isFirebaseAdminLinked = Boolean(
+  const isPrimarySuperAdmin = Boolean(
     currentUser?.email &&
-      currentUser.email.toLowerCase() === ADMIN_EMAIL.toLowerCase() &&
+      isPrimarySuperAdminEmail(currentUser.email) &&
       currentUser.emailVerified
   );
 
-  // Super Admin access is strictly gated by server-verified secret passcode session
-  const isSuperAdmin = superAdminAuthenticated;
+  // Super Admin: either server-verified session OR authenticated with verified primary email
+  const isSuperAdmin = Boolean(
+    superAdminAuthenticated ||
+      isPrimarySuperAdmin ||
+      (adminRecord && adminRecord.role === 'super_admin' && adminRecord.active !== false && isPrimarySuperAdmin)
+  );
+
   const isStaff = Boolean(!isSuperAdmin && staffRecord && staffRecord.active === true);
-  const isAdmin = isSuperAdmin || isStaff;
+
+  const isRegisteredAdmin = Boolean(
+    !isSuperAdmin &&
+      adminRecord &&
+      adminRecord.active !== false
+  );
+
+  const isFirebaseAdminLinked = Boolean(
+    (currentUser?.email &&
+      isAuthorizedAdminEmail(currentUser.email) &&
+      currentUser.emailVerified) ||
+      isRegisteredAdmin
+  );
+
+  const isAdmin = Boolean(
+    isSuperAdmin ||
+      isStaff ||
+      isRegisteredAdmin ||
+      (currentUser?.email && isAuthorizedAdminEmail(currentUser.email) && currentUser.emailVerified)
+  );
 
   const hasPermission = (perm: StaffPermission): boolean => {
-    if (isSuperAdmin) return true;
+    if (isSuperAdmin || isPrimarySuperAdmin) return true;
+    if (isRegisteredAdmin) return true;
+    if (currentUser?.email && isAuthorizedAdminEmail(currentUser.email) && currentUser.emailVerified) return true;
     if (!isStaff || !staffRecord) return false;
     return staffRecord.permissions.includes(perm);
+  };
+
+  const loginSuperAdminWithFirebaseToken = async (
+    customToken?: string
+  ): Promise<SuperAdminLoginResult> => {
+    try {
+      const token = customToken || (await currentUser?.getIdToken(true));
+      if (!token) {
+        return { ok: false, error: 'تعذر الحصول على رمز التحقق من Firebase.' };
+      }
+      const res = await loginSuperAdminWithFirebase(token);
+      if (res.ok && res.authenticated) {
+        lastActivityPingRef.current = Date.now();
+        applySessionState(true, res.idleExpiresAt, res.remainingIdleSeconds);
+      }
+      return res;
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'فشل التحقق عبر الخادم.' };
+    }
   };
 
   return (
@@ -684,6 +833,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         currentUser,
         userProfile,
         staffRecord,
+        adminRecord,
+        isPrimarySuperAdmin,
         isSuperAdmin,
         isFirebaseAdminLinked,
         isStaff,
@@ -694,6 +845,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         remainingIdleSeconds,
         superAdminExpiredNotice,
         clearSuperAdminExpiredNotice: () => setSuperAdminExpiredNotice(null),
+        loginSuperAdminWithFirebaseToken,
         loginSuperAdminWithPasscode,
         logoutSuperAdminSession,
         refreshSuperAdminSession,

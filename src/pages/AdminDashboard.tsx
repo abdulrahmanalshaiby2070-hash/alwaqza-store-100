@@ -42,6 +42,8 @@ import {
   Star,
   Truck,
   RotateCcw,
+  Download,
+  Upload,
 } from 'lucide-react';
 import {
   collection,
@@ -59,6 +61,7 @@ import {
   getFriendlyFirestoreErrorMessage,
   OperationType,
   ADMIN_EMAIL,
+  PRIMARY_SUPER_ADMIN_EMAIL,
 } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
@@ -77,6 +80,7 @@ import {
   NotificationItem,
   ContactMessage,
   StaffMember,
+  AdminMember,
   StaffPermission,
   ProductSpecification,
   ProductReview,
@@ -148,6 +152,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     currentUser,
     isAdmin,
     isSuperAdmin,
+    isPrimarySuperAdmin,
     isFirebaseAdminLinked,
     isStaff,
     staffRecord,
@@ -160,6 +165,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const { showToast } = useCart();
 
   const [cloudLinkLoading, setCloudLinkLoading] = useState(false);
+  const [backupLoading, setBackupLoading] = useState(false);
+  const [restoreLoading, setRestoreLoading] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeSubTab, setActiveSubTab] = useState<AdminSubTab>('overview');
   const [isAdminMenuOpen, setIsAdminMenuOpen] = useState(false);
@@ -177,7 +185,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [coupons, setCoupons] = useState<Coupon[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [staffList, setStaffList] = useState<StaffMember[]>([]);
+  const [adminList, setAdminList] = useState<AdminMember[]>([]);
   const [prefillStaffUser, setPrefillStaffUser] = useState<UserProfile | null>(null);
+  const [rbacTargetSubTab, setRbacTargetSubTab] = useState<'admins' | 'staff'>('admins');
 
   const [loading, setLoading] = useState(true);
 
@@ -373,7 +383,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     },
     {
       key: 'staff',
-      label: 'الموظفون والصلاحيات',
+      label: 'المسؤولون والموظفون',
       allowed: isSuperAdmin,
       icon: Shield,
     },
@@ -391,7 +401,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     },
     {
       key: 'seed',
-      label: 'تهيئة البيانات',
+      label: 'البيانات والنسخ الاحتياطي',
       allowed: isSuperAdmin,
       icon: Database,
     },
@@ -469,7 +479,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setSettings(INITIAL_SETTINGS);
       }
 
-      const canReadCloudProtected = isFirebaseAdminLinked || isStaff;
+      const canReadCloudProtected = isSuperAdmin || isAdmin || isFirebaseAdminLinked || isStaff;
 
       // Permission-scoped collections (require linked Firebase Admin or active Staff auth)
       if (canReadCloudProtected && (isSuperAdmin || hasPermission('manage_orders') || hasPermission('view_reports'))) {
@@ -551,12 +561,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       if (canReadCloudProtected && isSuperAdmin) {
         try {
-          const staffSnap = await getDocs(collection(db, 'staff'));
+          const [staffSnap, adminsSnap] = await Promise.all([
+            getDocs(collection(db, 'staff')),
+            getDocs(collection(db, 'admins')),
+          ]);
           const sList: StaffMember[] = [];
           staffSnap.forEach((d) => sList.push({ id: d.id, ...d.data() } as StaffMember));
           setStaffList(sList);
+
+          const aList: AdminMember[] = [];
+          adminsSnap.forEach((d) => aList.push({ id: d.id, ...d.data() } as AdminMember));
+          setAdminList(aList);
         } catch (err) {
-          console.warn('Staff read skipped:', err);
+          console.warn('Staff/Admins read skipped:', err);
         }
       }
     } catch (err) {
@@ -1158,7 +1175,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // ==================== Seed Handler ====================
+  // ==================== Seed & Backup Handlers ====================
   const handleTriggerSeed = () => {
     openConfirm(
       'تهيئة البيانات الافتراضية',
@@ -1170,6 +1187,138 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onRefreshData();
       }
     );
+  };
+
+  const handleExportBackup = async () => {
+    if (!isSuperAdmin) return;
+    setBackupLoading(true);
+    try {
+      const collectionNames = [
+        'categories',
+        'products',
+        'delivery_zones',
+        'coupons',
+        'banners',
+        'store_settings',
+        'orders',
+        'product_requests',
+        'users',
+        'staff',
+        'admins',
+        'notifications',
+        'contact_messages',
+      ];
+      const results = await Promise.allSettled(
+        collectionNames.map(async (name) => {
+          const snap = await getDocs(collection(db, name));
+          const items: Record<string, any>[] = [];
+          snap.forEach((d) => items.push({ id: d.id, ...d.data() }));
+          return { name, items };
+        })
+      );
+
+      const collectionsData: Record<string, Record<string, any>[]> = {};
+      results.forEach((res) => {
+        if (res.status === 'fulfilled') {
+          collectionsData[res.value.name] = res.value.items;
+        }
+      });
+
+      const backupPayload = {
+        exportedAt: new Date().toISOString(),
+        exportedBy: currentUser?.email || PRIMARY_SUPER_ADMIN_EMAIL,
+        store: 'AL-WAQZA STORE',
+        version: '1.0',
+        collections: collectionsData,
+      };
+
+      const blob = new Blob([JSON.stringify(backupPayload, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `alwaqza-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('تم تصدير نسخة احتياطية كاملة لقاعدة البيانات بنجاح.');
+    } catch (err) {
+      console.error('Backup export failed:', err);
+      showToast('تعذر تصدير النسخة الاحتياطية.');
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleRestoreBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isSuperAdmin) return;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || !parsed.collections) {
+        showToast('ملف النسخة الاحتياطية غير صالح.');
+        return;
+      }
+
+      const restorableCollections = [
+        'categories',
+        'products',
+        'delivery_zones',
+        'coupons',
+        'banners',
+        'store_settings',
+      ];
+      let totalRecords = 0;
+      restorableCollections.forEach((c) => {
+        if (Array.isArray(parsed.collections[c])) {
+          totalRecords += parsed.collections[c].length;
+        }
+      });
+
+      if (totalRecords === 0) {
+        showToast('لا توجد سجلات متجر قابلة للاستعادة في هذا الملف.');
+        return;
+      }
+
+      openConfirm(
+        'استعادة نسخة احتياطية سحابية',
+        `سيتم استعادة ودمج ${totalRecords} سجل في قاعدة بيانات المتجر (الأقسام، المنتجات، التوصيل، الكوبونات، البنرات، والإعدادات). هل تريد المتابعة؟`,
+        async () => {
+          setRestoreLoading(true);
+          let restoredCount = 0;
+          try {
+            for (const colName of restorableCollections) {
+              const items = parsed.collections[colName];
+              if (!Array.isArray(items)) continue;
+              for (const rawItem of items) {
+                if (!rawItem || typeof rawItem !== 'object') continue;
+                const { id, ...docData } = rawItem;
+                const docId = typeof id === 'string' && id.trim() ? id.trim() : '';
+                if (!docId) continue;
+                try {
+                  await setDoc(doc(db, colName, docId), docData, { merge: true });
+                  restoredCount++;
+                } catch (writeErr) {
+                  console.warn(`Restore skipped ${colName}/${docId}:`, writeErr);
+                }
+              }
+            }
+            showToast(`تمت استعادة ${restoredCount} سجل إلى قاعدة البيانات بنجاح!`);
+            fetchAllAdminData();
+            onRefreshData();
+          } finally {
+            setRestoreLoading(false);
+          }
+        }
+      );
+    } catch {
+      showToast('تعذر قراءة ملف JSON للنسخة الاحتياطية.');
+    }
   };
 
   // ==================== Cloud Link & Safe Logout Handlers ====================
@@ -1257,7 +1406,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-xl sm:text-2xl font-black">قائمة المسؤول ولوحة التحكم</h1>
               <span className="bg-amber-400 text-rose-950 text-[10px] font-black px-2.5 py-0.5 rounded-full">
-                {isSuperAdmin ? 'المدير الرئيسي' : isStaff ? 'موظف بصلاحيات محددة' : 'الإدارة'}
+                {isPrimarySuperAdmin
+                  ? 'المسؤول الرئيسي والأساسي 👑'
+                  : isSuperAdmin
+                  ? 'المدير الرئيسي'
+                  : isStaff
+                  ? 'موظف بصلاحيات محددة'
+                  : 'مسؤول إداري'}
               </span>
               {isSuperAdmin && idleCountdownLabel && (
                 <span
@@ -1369,7 +1524,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {currentUser?.email}
                 </div>
                 <div className="text-rose-200 text-[10px]">
-                  الصلاحية: {isSuperAdmin ? 'المدير الرئيسي (كامل الصلاحيات)' : 'موظف بصلاحيات محددة'}
+                  الصلاحية:{' '}
+                  {isPrimarySuperAdmin
+                    ? 'المسؤول الرئيسي والأساسي (كامل الصلاحيات)'
+                    : isSuperAdmin
+                    ? 'المدير الرئيسي (كامل الصلاحيات)'
+                    : isStaff
+                    ? 'موظف بصلاحيات محددة'
+                    : 'مسؤول إداري'}
                 </div>
               </div>
             </div>
@@ -3043,6 +3205,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           isSuperAdmin={isSuperAdmin}
           onAssignStaff={(u) => {
             setPrefillStaffUser(u);
+            setRbacTargetSubTab('staff');
+            setActiveSubTab('staff');
+          }}
+          onAssignAdmin={(u) => {
+            setPrefillStaffUser(u);
+            setRbacTargetSubTab('admins');
             setActiveSubTab('staff');
           }}
           onRefresh={fetchAllAdminData}
@@ -3309,13 +3477,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* ==================== TAB 11: Staff RBAC (Super Admin Only) ==================== */}
+      {/* ==================== TAB 11: Admins & Staff RBAC (Super Admin Only) ==================== */}
       {activeSubTab === 'staff' && isSuperAdmin && (
         <AdminStaffTab
+          adminList={adminList}
           staffList={staffList}
           customers={customers}
           prefillUser={prefillStaffUser}
-          currentAdminEmail={currentUser?.email || ADMIN_EMAIL}
+          initialSubTab={rbacTargetSubTab}
+          currentAdminEmail={currentUser?.email || PRIMARY_SUPER_ADMIN_EMAIL}
+          isPrimarySuperAdmin={isPrimarySuperAdmin}
           onRefresh={() => {
             setPrefillStaffUser(null);
             fetchAllAdminData();
@@ -3637,25 +3808,73 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         />
       )}
 
-      {/* ==================== TAB 14: Seed Data Initializer (Super Admin Only) ==================== */}
+      {/* ==================== TAB 14: Seed Data & Full Backup (Super Admin Only) ==================== */}
       {activeSubTab === 'seed' && isSuperAdmin && (
-        <div className="bg-white rounded-3xl p-8 border border-gray-200/90 shadow-sm space-y-5 text-center max-w-xl mx-auto">
-          <div className="w-16 h-16 rounded-full bg-rose-50 text-rose-800 flex items-center justify-center mx-auto">
-            <Database className="w-8 h-8" />
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl mx-auto">
+          <div className="bg-white rounded-3xl p-7 border border-gray-200/90 shadow-sm space-y-5 text-center flex flex-col justify-between">
+            <div className="space-y-3">
+              <div className="w-16 h-16 rounded-full bg-rose-50 text-rose-800 flex items-center justify-center mx-auto">
+                <Database className="w-8 h-8" />
+              </div>
+              <div>
+                <h2 className="text-lg font-black text-gray-900">تهيئة وتغذية البيانات السحابية</h2>
+                <p className="text-xs text-gray-500 mt-1 leading-relaxed">
+                  إذا كانت مجموعات Firestore فارغة، يمكنك تهيئة الأقسام، المنتجات، مناطق التوصيل،
+                  الكوبونات، والإعدادات بنقرة واحدة.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleTriggerSeed}
+              className="py-3 px-6 bg-rose-800 hover:bg-rose-900 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer"
+            >
+              تهيئة وتغذية المتجر الآن
+            </button>
           </div>
-          <div>
-            <h2 className="text-xl font-black text-gray-900">تهيئة وتغذية البيانات السحابية</h2>
-            <p className="text-xs text-gray-500 mt-1">
-              إذا كانت مجموعات Firestore فارغة، يمكنك تهيئة الأقسام، المنتجات، مناطق التوصيل،
-              الكوبونات، والإعدادات بنقرة واحدة.
-            </p>
+
+          <div className="bg-white rounded-3xl p-7 border border-gray-200/90 shadow-sm space-y-5 text-center flex flex-col justify-between">
+            <div className="space-y-3">
+              <div className="w-16 h-16 rounded-full bg-amber-50 text-amber-700 flex items-center justify-center mx-auto border border-amber-200">
+                <Download className="w-8 h-8" />
+              </div>
+              <div>
+                <h2 className="text-lg font-black text-gray-900">النسخ الاحتياطي والاستعادة (Backup)</h2>
+                <p className="text-xs text-gray-500 mt-1 leading-relaxed">
+                  تصدير نسخة احتياطية كاملة بصيغة JSON لجميع بيانات المتجر، الطلبات، العملاء،
+                  المسؤولين، والإعدادات، أو استعادة نسخة سابقة بأمان.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={handleExportBackup}
+                disabled={backupLoading}
+                className="flex-1 py-3 px-4 bg-gray-900 hover:bg-black text-white font-bold text-xs rounded-xl shadow-md cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                <Download className="w-4 h-4 text-amber-400" />
+                <span>{backupLoading ? 'جارٍ التصدير...' : 'تصدير نسخة احتياطية كاملة'}</span>
+              </button>
+
+              <input
+                ref={backupInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleRestoreBackupFile}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => backupInputRef.current?.click()}
+                disabled={restoreLoading}
+                className="flex-1 py-3 px-4 bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-300 font-bold text-xs rounded-xl cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                <Upload className="w-4 h-4 text-amber-800" />
+                <span>{restoreLoading ? 'جارٍ الاستعادة...' : 'استعادة نسخة (JSON)'}</span>
+              </button>
+            </div>
           </div>
-          <button
-            onClick={handleTriggerSeed}
-            className="py-3 px-6 bg-rose-800 hover:bg-rose-900 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer"
-          >
-            تهيئة وتغذية المتجر الآن
-          </button>
         </div>
       )}
     </div>

@@ -14,6 +14,10 @@ let inMemoryAdminToken: string | null = null;
 
 export interface SuperAdminSessionStatus {
   authenticated: boolean;
+  role?: 'super_admin' | 'admin';
+  isPrimary?: boolean;
+  email?: string;
+  primaryAdminEmail?: string;
   expiresAt?: number;
   idleTimeoutMs?: number;
   idleExpiresAt?: number;
@@ -24,6 +28,9 @@ export interface SuperAdminSessionStatus {
 export interface SuperAdminLoginResult {
   ok: boolean;
   authenticated?: boolean;
+  role?: 'super_admin' | 'admin';
+  isPrimary?: boolean;
+  email?: string;
   locked?: boolean;
   retryAfterSeconds?: number;
   remainingAttempts?: number;
@@ -72,6 +79,38 @@ function buildHeaders(extra?: Record<string, string>): Record<string, string> {
 
 export function clearInMemoryAdminToken() {
   inMemoryAdminToken = null;
+}
+
+export async function loginSuperAdminWithFirebase(idToken: string): Promise<SuperAdminLoginResult> {
+  const res = await fetch(`${API_BASE}/api/super-admin/firebase-login`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken }),
+  });
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return {
+      ok: false,
+      authenticated: false,
+      error: 'تعذر الاتصال بخادم التحقق من هوية المسؤول.',
+    };
+  }
+
+  const data = (await res.json().catch(() => ({}))) as SuperAdminLoginResult;
+  if (res.ok && data.ok && data.authenticated) {
+    if ((data as any).token) {
+      inMemoryAdminToken = String((data as any).token);
+    }
+    return data;
+  }
+
+  return {
+    ok: false,
+    authenticated: false,
+    error: data.error || 'تعذر التحقق من هوية المسؤول الرئيسي عبر Firebase.',
+  };
 }
 
 export async function loginSuperAdmin(passcode: string): Promise<SuperAdminLoginResult> {

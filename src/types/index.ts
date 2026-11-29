@@ -1,4 +1,17 @@
-export type UserRole = 'customer' | 'staff' | 'admin';
+export type UserRole = 'customer' | 'staff' | 'admin' | 'super_admin';
+
+export interface AdminMember {
+  id: string;
+  userId: string;
+  email: string;
+  displayName: string;
+  role: 'admin' | 'super_admin';
+  isPrimary?: boolean;
+  active?: boolean;
+  addedBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
 
 export type StaffPermission =
   | 'manage_products'

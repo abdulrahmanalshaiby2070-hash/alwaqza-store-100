@@ -50,7 +50,24 @@ try {
 export const db = firestoreInstance;
 export const googleProvider = new GoogleAuthProvider();
 
-export const ADMIN_EMAIL = 'alwaqzastoreapp@gmail.com';
+export const PRIMARY_SUPER_ADMIN_EMAIL = 'alwqza.store@gmail.com';
+export const LEGACY_ADMIN_EMAIL = 'alwaqzastoreapp@gmail.com';
+export const ADMIN_EMAIL = PRIMARY_SUPER_ADMIN_EMAIL;
+export const AUTHORIZED_ADMIN_EMAILS = [
+  PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase(),
+  LEGACY_ADMIN_EMAIL.toLowerCase(),
+];
+
+export function isPrimarySuperAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return email.trim().toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase();
+}
+
+export function isAuthorizedAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  const lower = email.trim().toLowerCase();
+  return AUTHORIZED_ADMIN_EMAILS.includes(lower);
+}
 
 export enum OperationType {
   CREATE = 'create',

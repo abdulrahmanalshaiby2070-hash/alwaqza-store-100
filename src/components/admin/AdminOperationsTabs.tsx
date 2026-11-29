@@ -13,10 +13,15 @@ import {
   Search,
   Send,
   Mail,
+  Crown,
+  ShieldCheck,
+  Lock,
 } from 'lucide-react';
 import { doc, setDoc, addDoc, updateDoc, deleteDoc, collection } from 'firebase/firestore';
 import {
   db,
+  PRIMARY_SUPER_ADMIN_EMAIL,
+  isPrimarySuperAdminEmail,
   logFirestoreError,
   getFriendlyFirestoreErrorMessage,
   OperationType,
@@ -31,6 +36,7 @@ import {
   NotificationItem,
   StaffMember,
   StaffPermission,
+  AdminMember,
 } from '../../types';
 
 export const STAFF_PERMISSION_LABELS: { key: StaffPermission; label: string }[] = [
@@ -54,6 +60,7 @@ interface CustomersTabProps {
   contactMessages: ContactMessage[];
   isSuperAdmin: boolean;
   onAssignStaff: (user: UserProfile) => void;
+  onAssignAdmin?: (user: UserProfile) => void;
   onRefresh: () => void;
   showToast: (msg: string) => void;
   onConfirmAction: (title: string, message: string, action: () => Promise<void>) => void;
@@ -65,6 +72,7 @@ export const AdminCustomersTab: React.FC<CustomersTabProps> = ({
   contactMessages,
   isSuperAdmin,
   onAssignStaff,
+  onAssignAdmin,
   onRefresh,
   showToast,
   onConfirmAction,
@@ -174,18 +182,30 @@ export const AdminCustomersTab: React.FC<CustomersTabProps> = ({
                     <td className="p-3">
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          u.role === 'admin'
-                            ? 'bg-amber-100 text-amber-900'
+                          u.email?.toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase()
+                            ? 'bg-amber-100 text-amber-950 border border-amber-300'
+                            : u.role === 'super_admin'
+                            ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                            : u.role === 'admin'
+                            ? 'bg-rose-100 text-rose-900'
                             : u.role === 'staff'
                             ? 'bg-purple-100 text-purple-900'
                             : 'bg-gray-100 text-gray-700'
                         }`}
                       >
-                        {u.role === 'admin' ? 'مدير' : u.role === 'staff' ? 'موظف' : 'عميل'}
+                        {u.email?.toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase()
+                          ? 'المالك والمسؤول الرئيسي 👑'
+                          : u.role === 'super_admin'
+                          ? 'مسؤول رئيسي'
+                          : u.role === 'admin'
+                          ? 'مسؤول إداري'
+                          : u.role === 'staff'
+                          ? 'موظف'
+                          : 'عميل'}
                       </span>
                     </td>
                     <td className="p-3">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         {cleanPhone && (
                           <a
                             href={`https://wa.me/967${cleanPhone}`}
@@ -197,14 +217,31 @@ export const AdminCustomersTab: React.FC<CustomersTabProps> = ({
                             <span>واتساب</span>
                           </a>
                         )}
-                        {isSuperAdmin && u.role !== 'admin' && (
-                          <button
-                            onClick={() => onAssignStaff(u)}
-                            className="px-2.5 py-1.5 bg-purple-50 text-purple-800 hover:bg-purple-100 rounded-lg font-bold cursor-pointer"
-                          >
-                            تعيين كموظف
-                          </button>
-                        )}
+                        {u.email?.toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase() ? (
+                          <span className="text-[10px] text-amber-700 font-bold px-2 py-1 bg-amber-50 rounded-lg border border-amber-200">
+                            حساب محمي
+                          </span>
+                        ) : isSuperAdmin ? (
+                          <>
+                            {u.role !== 'admin' && u.role !== 'super_admin' && onAssignAdmin && (
+                              <button
+                                onClick={() => onAssignAdmin(u)}
+                                className="px-2.5 py-1.5 bg-rose-50 text-rose-800 hover:bg-rose-100 rounded-lg font-bold cursor-pointer text-[11px]"
+                                title="تعيين كمسؤول إداري"
+                              >
+                                تعيين كمسؤول
+                              </button>
+                            )}
+                            {u.role !== 'admin' && (
+                              <button
+                                onClick={() => onAssignStaff(u)}
+                                className="px-2.5 py-1.5 bg-purple-50 text-purple-800 hover:bg-purple-100 rounded-lg font-bold cursor-pointer text-[11px]"
+                              >
+                                تعيين كموظف
+                              </button>
+                            )}
+                          </>
+                        ) : null}
                       </div>
                     </td>
                   </tr>
@@ -883,26 +920,35 @@ export const AdminNotificationsTab: React.FC<NotificationsTabProps> = ({
   );
 };
 
-// ==================== 5. Staff RBAC Tab (Super Admin Only) ====================
+// ==================== 5. Staff & Admins RBAC Tab (Super Admin Only) ====================
 interface StaffTabProps {
+  adminList: AdminMember[];
   staffList: StaffMember[];
   customers: UserProfile[];
   prefillUser?: UserProfile | null;
+  initialSubTab?: 'admins' | 'staff';
   currentAdminEmail: string;
+  isPrimarySuperAdmin: boolean;
   onRefresh: () => void;
   showToast: (msg: string) => void;
   onConfirmAction: (title: string, message: string, action: () => Promise<void>) => void;
 }
 
 export const AdminStaffTab: React.FC<StaffTabProps> = ({
+  adminList,
   staffList,
   customers,
   prefillUser,
+  initialSubTab = 'admins',
   currentAdminEmail,
+  isPrimarySuperAdmin,
   onRefresh,
   showToast,
   onConfirmAction,
 }) => {
+  const [activeRbacTab, setActiveRbacTab] = useState<'admins' | 'staff'>(initialSubTab);
+
+  // Staff state
   const [userId, setUserId] = useState(prefillUser?.userId || '');
   const [email, setEmail] = useState(prefillUser?.email || '');
   const [displayName, setDisplayName] = useState(prefillUser?.displayName || '');
@@ -912,20 +958,43 @@ export const AdminStaffTab: React.FC<StaffTabProps> = ({
     'manage_requests',
   ]);
 
+  // Admin state
+  const [adminUserId, setAdminUserId] = useState(prefillUser?.userId || '');
+  const [adminEmail, setAdminEmail] = useState(prefillUser?.email || '');
+  const [adminDisplayName, setAdminDisplayName] = useState(prefillUser?.displayName || '');
+  const [savingAdmin, setSavingAdmin] = useState(false);
+
+  React.useEffect(() => {
+    setActiveRbacTab(initialSubTab);
+  }, [initialSubTab]);
+
   React.useEffect(() => {
     if (prefillUser) {
       setUserId(prefillUser.userId || '');
       setEmail(prefillUser.email || '');
       setDisplayName(prefillUser.displayName || 'موظف المتجر');
+
+      setAdminUserId(prefillUser.userId || '');
+      setAdminEmail(prefillUser.email || '');
+      setAdminDisplayName(prefillUser.displayName || 'مسؤول إداري');
     }
   }, [prefillUser]);
 
-  const handleSelectCustomer = (uid: string) => {
+  const handleSelectCustomerForStaff = (uid: string) => {
     setUserId(uid);
     const found = customers.find((c) => c.userId === uid);
     if (found) {
       setEmail(found.email);
       setDisplayName(found.displayName || 'موظف المتجر');
+    }
+  };
+
+  const handleSelectCustomerForAdmin = (uid: string) => {
+    setAdminUserId(uid);
+    const found = customers.find((c) => c.userId === uid);
+    if (found) {
+      setAdminEmail(found.email);
+      setAdminDisplayName(found.displayName || 'مسؤول إداري');
     }
   };
 
@@ -951,11 +1020,10 @@ export const AdminStaffTab: React.FC<StaffTabProps> = ({
         role: 'staff',
         permissions,
         active: true,
-        addedBy: currentAdminEmail,
+        addedBy: currentAdminEmail || PRIMARY_SUPER_ADMIN_EMAIL,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
-      // Sync user role badge cleanly if user doc exists
       try {
         await updateDoc(doc(db, 'users', cleanUid), { role: 'staff' });
       } catch {
@@ -994,174 +1062,524 @@ export const AdminStaffTab: React.FC<StaffTabProps> = ({
     );
   };
 
+  const handleSaveAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUid = adminUserId.trim();
+    const cleanEmail = adminEmail.trim().toLowerCase();
+    const cleanName = adminDisplayName.trim();
+
+    if (!cleanUid || !cleanEmail || !cleanName) {
+      showToast('يرجى إدخال كافة بيانات المسؤول (UID، البريد، الاسم)');
+      return;
+    }
+
+    if (isPrimarySuperAdminEmail(cleanEmail)) {
+      showToast('هذا البريد هو بريد المسؤول الرئيسي والأساسي للمتجر مسبقاً.');
+      return;
+    }
+
+    setSavingAdmin(true);
+    try {
+      await setDoc(doc(db, 'admins', cleanUid), {
+        userId: cleanUid,
+        email: cleanEmail,
+        displayName: cleanName,
+        role: 'admin',
+        isPrimary: false,
+        active: true,
+        addedBy: currentAdminEmail || PRIMARY_SUPER_ADMIN_EMAIL,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      try {
+        await updateDoc(doc(db, 'users', cleanUid), { role: 'admin' });
+      } catch {
+        // ignore
+      }
+
+      showToast('تمت إضافة المسؤول الإداري بنجاح!');
+      setAdminUserId('');
+      setAdminEmail('');
+      setAdminDisplayName('');
+      onRefresh();
+    } catch (err) {
+      logFirestoreError(err, OperationType.WRITE, `admins/${cleanUid}`);
+      showToast(getFriendlyFirestoreErrorMessage(err));
+    } finally {
+      setSavingAdmin(false);
+    }
+  };
+
+  const handleToggleAdminStatus = async (a: AdminMember) => {
+    if (isPrimarySuperAdminEmail(a.email)) {
+      showToast('حساب المسؤول الرئيسي والأساسي محمي دائماً ولا يمكن إيقافه.');
+      return;
+    }
+    const nextActive = a.active === false ? true : false;
+    try {
+      await updateDoc(doc(db, 'admins', a.id), {
+        active: nextActive,
+        updatedAt: new Date().toISOString(),
+      });
+      showToast(nextActive ? 'تم تفعيل حساب المسؤول' : 'تم إيقاف حساب المسؤول مؤقتاً');
+      onRefresh();
+    } catch (err) {
+      logFirestoreError(err, OperationType.UPDATE, `admins/${a.id}`);
+      showToast(getFriendlyFirestoreErrorMessage(err));
+    }
+  };
+
+  const handleDeleteAdmin = (a: AdminMember) => {
+    if (isPrimarySuperAdminEmail(a.email)) {
+      showToast('لا يمكن حذف أو سحب صلاحيات المسؤول الرئيسي والأساسي للمتجر.');
+      return;
+    }
+    onConfirmAction(
+      'سحب صلاحيات المسؤول',
+      `هل أنت متأكد من سحب صلاحيات الإدارة للمسؤول "${a.displayName}" (${a.email})؟`,
+      async () => {
+        try {
+          await deleteDoc(doc(db, 'admins', a.id));
+          try {
+            await updateDoc(doc(db, 'users', a.userId), { role: 'customer' });
+          } catch {
+            // ignore
+          }
+          showToast('تم سحب صلاحيات المسؤول بنجاح');
+          onRefresh();
+        } catch (err) {
+          logFirestoreError(err, OperationType.DELETE, `admins/${a.id}`);
+          showToast(getFriendlyFirestoreErrorMessage(err));
+        }
+      }
+    );
+  };
+
   return (
     <div className="bg-white rounded-3xl p-5 sm:p-6 border border-gray-200/90 shadow-sm space-y-6">
-      <div className="border-b border-gray-100 pb-4">
-        <h2 className="text-lg font-black text-gray-900 flex items-center gap-2">
-          <Shield className="w-5 h-5 text-rose-800" />
-          <span>إدارة الموظفين والصلاحيات (Super Admin)</span>
-        </h2>
-        <p className="text-xs text-gray-500">
-          إنشاء حسابات الموظفين وتحديد صلاحيات الوصول المفروضة على قاعدة البيانات مباشرة
-        </p>
+      {/* Top Header */}
+      <div className="border-b border-gray-100 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-black text-gray-900 flex items-center gap-2">
+            <Shield className="w-5 h-5 text-rose-800" />
+            <span>إدارة المسؤولين وطاقم العمل (Admins & Staff RBAC)</span>
+          </h2>
+          <p className="text-xs text-gray-500 mt-0.5">
+            صلاحيات المسؤول الرئيسي والأساسي: إضافة وتعديل وإيقاف وحذف المسؤولين والموظفين
+          </p>
+        </div>
+
+        {/* Sub-tabs toggle */}
+        <div className="flex items-center gap-2 bg-gray-100 p-1 rounded-2xl shrink-0 text-xs font-bold">
+          <button
+            type="button"
+            onClick={() => setActiveRbacTab('admins')}
+            className={`px-3.5 py-1.5 rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+              activeRbacTab === 'admins'
+                ? 'bg-rose-800 text-white shadow-xs'
+                : 'text-gray-600 hover:text-gray-900'
+            }`}
+          >
+            <Crown className="w-3.5 h-3.5" />
+            <span>المسؤولون ({adminList.length + 1})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveRbacTab('staff')}
+            className={`px-3.5 py-1.5 rounded-xl transition-all cursor-pointer flex items-center gap-1.5 ${
+              activeRbacTab === 'staff'
+                ? 'bg-rose-800 text-white shadow-xs'
+                : 'text-gray-600 hover:text-gray-900'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>الموظفون ({staffList.length})</span>
+          </button>
+        </div>
       </div>
 
-      <form onSubmit={handleSaveStaff} className="p-4 bg-gray-50 rounded-2xl border border-gray-200 space-y-4 text-xs">
-        <h4 className="font-bold text-gray-900">+ إضافة أو تعديل صلاحيات موظف:</h4>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div className="sm:col-span-2">
-            <label className="block font-bold text-gray-700 mb-1">اختر من العملاء المسجلين:</label>
-            <select
-              value={userId}
-              onChange={(e) => handleSelectCustomer(e.target.value)}
-              className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white font-bold"
-            >
-              <option value="">-- اختر حساباً مسجلاً أو أدخل UID يدوياً أدناه --</option>
-              {customers
-                .filter((c) => c.role !== 'admin')
-                .map((c) => (
-                  <option key={c.userId} value={c.userId}>
-                    {c.displayName} ({c.email})
-                  </option>
-                ))}
-            </select>
-          </div>
-          <input
-            type="text"
-            required
-            value={userId}
-            onChange={(e) => setUserId(e.target.value)}
-            placeholder="معرف المستخدم (Firebase UID)"
-            className="px-3 py-2 border border-gray-300 rounded-xl bg-white font-mono dir-ltr"
-          />
-          <input
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="البريد الإلكتروني للموظف"
-            className="px-3 py-2 border border-gray-300 rounded-xl bg-white font-mono dir-ltr"
-          />
-          <input
-            type="text"
-            required
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
-            placeholder="الاسم الكامل للموظف"
-            className="sm:col-span-2 px-3 py-2 border border-gray-300 rounded-xl bg-white"
-          />
-        </div>
-
-        <div className="space-y-2">
-          <span className="font-bold text-gray-800 block">الصلاحيات الممنوحة:</span>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            {STAFF_PERMISSION_LABELS.map((p) => (
-              <label
-                key={p.key}
-                className={`flex items-center gap-2 p-2.5 rounded-xl border cursor-pointer transition-colors ${
-                  permissions.includes(p.key)
-                    ? 'bg-rose-50 border-rose-300 text-rose-950 font-bold'
-                    : 'bg-white border-gray-200 text-gray-600'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={permissions.includes(p.key)}
-                  onChange={() => togglePerm(p.key)}
-                  className="rounded text-rose-800"
-                />
-                <span>{p.label}</span>
-              </label>
-            ))}
-          </div>
-        </div>
-
-        <button
-          type="submit"
-          className="bg-rose-800 hover:bg-rose-900 text-white font-bold py-2.5 px-5 rounded-xl cursor-pointer inline-flex items-center gap-1.5"
-        >
-          <CheckCircle2 className="w-4 h-4" />
-          <span>حفظ صلاحيات الموظف</span>
-        </button>
-      </form>
-
-      <div className="space-y-3 text-xs">
-        {staffList.length === 0 ? (
-          <p className="text-gray-400 text-center py-6">لا يوجد موظفون مضافون حالياً.</p>
-        ) : (
-          staffList.map((s) => (
-            <div
-              key={s.id}
-              className="p-4 rounded-2xl border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white"
-            >
+      {/* ==================== TAB A: Admins Management ==================== */}
+      {activeRbacTab === 'admins' && (
+        <div className="space-y-6">
+          {/* Primary Super Admin Highlight Card */}
+          <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-l from-amber-500/20 via-amber-400/10 to-rose-900/10 border-2 border-amber-400 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start sm:items-center gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-amber-500 to-amber-300 text-gray-950 flex items-center justify-center font-black shadow-md shrink-0">
+                <Crown className="w-6 h-6" />
+              </div>
               <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="font-bold text-gray-900 text-sm">{s.displayName}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                      s.active ? 'bg-emerald-100 text-emerald-800' : 'bg-gray-100 text-gray-500'
-                    }`}
-                  >
-                    {s.active ? 'نشط' : 'موقوف'}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-black text-gray-950 text-sm sm:text-base">
+                    المسؤول الرئيسي والأساسي (Super Admin & Owner)
+                  </span>
+                  <span className="bg-amber-400 text-rose-950 text-[10px] font-black px-2.5 py-0.5 rounded-full border border-amber-500 shadow-2xs">
+                    المالك الأعلى صلاحية 👑
                   </span>
                 </div>
-                <span className="font-mono text-gray-500 block">{s.email}</span>
-                <div className="flex flex-wrap gap-1 pt-1">
-                  {s.permissions.map((perm) => (
-                    <span
-                      key={perm}
-                      className="bg-purple-50 text-purple-800 px-2 py-0.5 rounded text-[10px] font-bold"
-                    >
-                      {STAFF_PERMISSION_LABELS.find((x) => x.key === perm)?.label || perm}
-                    </span>
-                  ))}
+                <div className="flex items-center gap-2 flex-wrap font-mono text-xs text-rose-950 font-bold dir-ltr">
+                  <span>{PRIMARY_SUPER_ADMIN_EMAIL}</span>
                 </div>
+                <p className="text-[11px] text-gray-600 leading-relaxed">
+                  يتمتع بكامل الصلاحيات المطلقة لإدارة المسؤولين، المستخدمين، المنتجات، الطلبات، الإعدادات، الأمان، والنسخ الاحتياطي. محمي برمجياً من الحذف أو التعديل أو سحب الصلاحيات.
+                </p>
+              </div>
+            </div>
+
+            <div className="shrink-0 flex items-center gap-2">
+              <span className="px-3 py-1.5 bg-emerald-100 text-emerald-900 text-xs font-black rounded-xl border border-emerald-300 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                <span>محمي ومحصّن سحابياً</span>
+              </span>
+            </div>
+          </div>
+
+          {/* Primary Super Admin Verification Notice if not logged in via primary email */}
+          {!isPrimarySuperAdmin && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 text-xs leading-relaxed">
+              <strong>تنبيه أمني من قاعدة البيانات:</strong> إدارة قائمة المسؤولين (إضافة / تعديل / إيقاف / حذف) تتطلب تسجيل الدخول عبر Firebase بحساب المسؤول الرئيسي والأساسي (<span className="font-mono font-bold dir-ltr">{PRIMARY_SUPER_ADMIN_EMAIL}</span>).
+            </div>
+          )}
+
+          {/* Form to Add/Edit Admin */}
+          <form onSubmit={handleSaveAdmin} className="p-4 sm:p-5 bg-gray-50 rounded-2xl border border-gray-200 space-y-4 text-xs">
+            <div className="flex items-center justify-between">
+              <h4 className="font-bold text-gray-900 text-sm flex items-center gap-1.5">
+                <Plus className="w-4 h-4 text-rose-800" />
+                <span>إضافة أو تعديل مسؤول إداري (Administrator):</span>
+              </h4>
+              <span className="text-[11px] text-gray-500">
+                يمنح صلاحية إدارة المتجر المعتادة (ولا يمنح صلاحيات المسؤول الرئيسي)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block font-bold text-gray-700 mb-1">اختر من العملاء المسجلين:</label>
+                <select
+                  value={adminUserId}
+                  onChange={(e) => handleSelectCustomerForAdmin(e.target.value)}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white font-bold"
+                >
+                  <option value="">-- اختر حساباً مسجلاً أو أدخل UID يدوياً أدناه --</option>
+                  {customers
+                    .filter((c) => c.email?.toLowerCase() !== PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase())
+                    .map((c) => (
+                      <option key={c.userId} value={c.userId}>
+                        {c.displayName} ({c.email})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold text-gray-700 mb-1">معرف المستخدم (UID):</label>
+                <input
+                  type="text"
+                  required
+                  value={adminUserId}
+                  onChange={(e) => setAdminUserId(e.target.value)}
+                  placeholder="Firebase UID"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white font-mono dir-ltr"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-gray-700 mb-1">البريد الإلكتروني:</label>
+                <input
+                  type="email"
+                  required
+                  value={adminEmail}
+                  onChange={(e) => setAdminEmail(e.target.value)}
+                  placeholder="البريد الإلكتروني للمسؤول"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white font-mono dir-ltr"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-bold text-gray-700 mb-1">الاسم الكامل / الصفة الإدارية:</label>
+                <input
+                  type="text"
+                  required
+                  value={adminDisplayName}
+                  onChange={(e) => setAdminDisplayName(e.target.value)}
+                  placeholder="مثال: أحمد الوقزة - مدير العمليات"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingAdmin}
+              className="bg-rose-800 hover:bg-rose-900 disabled:opacity-50 text-white font-bold py-2.5 px-5 rounded-xl cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{savingAdmin ? 'جارٍ الحفظ...' : 'حفظ وإضافة المسؤول الإداري'}</span>
+            </button>
+          </form>
+
+          {/* Admins List */}
+          <div className="space-y-3 text-xs">
+            <h4 className="font-bold text-gray-900">سجل المسؤولين الإداريين المسجلين:</h4>
+            
+            {/* Primary Super Admin Item */}
+            <div className="p-4 rounded-2xl border-2 border-amber-300 bg-amber-50/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-black text-gray-900 text-sm">
+                    المدير العام والمالك الأساسي
+                  </span>
+                  <span className="bg-amber-400 text-rose-950 px-2 py-0.5 rounded-full text-[10px] font-black border border-amber-500">
+                    المسؤول الرئيسي 👑
+                  </span>
+                  <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                    نشط دائماً
+                  </span>
+                </div>
+                <span className="font-mono text-gray-700 font-bold block dir-ltr text-right sm:text-left">
+                  {PRIMARY_SUPER_ADMIN_EMAIL}
+                </span>
+                <span className="text-[11px] text-gray-500 block">
+                  كامل الصلاحيات المطلقة • إدارة المسؤولين والمستخدمين وقواعد الأمان والنسخ الاحتياطي
+                </span>
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                <button
-                  onClick={() => {
-                    setUserId(s.userId);
-                    setEmail(s.email);
-                    setDisplayName(s.displayName);
-                    setPermissions(s.permissions);
-                  }}
-                  className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 font-bold rounded-xl cursor-pointer"
-                >
-                  تعديل الصلاحيات
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await updateDoc(doc(db, 'staff', s.id), {
-                        active: !s.active,
-                        updatedAt: new Date().toISOString(),
-                      });
-                      showToast(s.active ? 'تم تعطيل حساب الموظف' : 'تم تفعيل حساب الموظف');
-                      onRefresh();
-                    } catch (err) {
-                      logFirestoreError(err, OperationType.UPDATE, `staff/${s.id}`);
-                      showToast(getFriendlyFirestoreErrorMessage(err));
-                    }
-                  }}
-                  className="px-3 py-1.5 bg-amber-50 text-amber-800 hover:bg-amber-100 font-bold rounded-xl cursor-pointer"
-                >
-                  {s.active ? 'تعطيل' : 'تفعيل'}
-                </button>
-                <button
-                  onClick={() => handleDeleteStaff(s)}
-                  className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                  title="سحب الصلاحيات"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <span className="px-3 py-1 bg-amber-100 text-amber-900 font-bold rounded-xl text-[11px] border border-amber-200 flex items-center gap-1">
+                  <Lock className="w-3.5 h-3.5 text-amber-800" />
+                  <span>غير قابل للحذف أو التعطيل</span>
+                </span>
               </div>
             </div>
-          ))
-        )}
-      </div>
+
+            {/* Other Admins */}
+            {adminList
+              .filter((a) => a.email.toLowerCase() !== PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase())
+              .map((a) => (
+                <div
+                  key={a.id}
+                  className="p-4 rounded-2xl border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white hover:border-gray-300 transition-colors"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-gray-900 text-sm">{a.displayName}</span>
+                      <span className="bg-rose-100 text-rose-900 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                        مسؤول إداري
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          a.active !== false ? 'bg-emerald-100 text-emerald-800' : 'bg-gray-100 text-gray-500'
+                        }`}
+                      >
+                        {a.active !== false ? 'نشط' : 'موقوف'}
+                      </span>
+                    </div>
+                    <span className="font-mono text-gray-500 block dir-ltr text-right sm:text-left">
+                      {a.email}
+                    </span>
+                    <span className="text-[11px] text-gray-400 block font-mono">
+                      UID: {a.userId} • أضيف بواسطة: {a.addedBy || 'المسؤول الرئيسي'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminUserId(a.userId);
+                        setAdminEmail(a.email);
+                        setAdminDisplayName(a.displayName);
+                        showToast(`تم تحميل بيانات "${a.displayName}" في النموذج للتعديل`);
+                      }}
+                      className="px-3 py-1.5 font-bold rounded-xl bg-blue-50 text-blue-800 hover:bg-blue-100 cursor-pointer text-xs"
+                    >
+                      تعديل
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleAdminStatus(a)}
+                      className={`px-3 py-1.5 font-bold rounded-xl cursor-pointer text-xs ${
+                        a.active !== false
+                          ? 'bg-amber-50 text-amber-800 hover:bg-amber-100'
+                          : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                      }`}
+                    >
+                      {a.active !== false ? 'إيقاف مؤقت' : 'تفعيل الحساب'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteAdmin(a)}
+                      className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                      title="سحب الصلاحيات وحذف المسؤول"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB B: Staff Management ==================== */}
+      {activeRbacTab === 'staff' && (
+        <div className="space-y-6">
+          <form onSubmit={handleSaveStaff} className="p-4 bg-gray-50 rounded-2xl border border-gray-200 space-y-4 text-xs">
+            <h4 className="font-bold text-gray-900">+ إضافة أو تعديل صلاحيات موظف:</h4>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block font-bold text-gray-700 mb-1">اختر من العملاء المسجلين:</label>
+                <select
+                  value={userId}
+                  onChange={(e) => handleSelectCustomerForStaff(e.target.value)}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white font-bold"
+                >
+                  <option value="">-- اختر حساباً مسجلاً أو أدخل UID يدوياً أدناه --</option>
+                  {customers
+                    .filter((c) => c.role !== 'admin' && c.role !== 'super_admin')
+                    .map((c) => (
+                      <option key={c.userId} value={c.userId}>
+                        {c.displayName} ({c.email})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <input
+                type="text"
+                required
+                value={userId}
+                onChange={(e) => setUserId(e.target.value)}
+                placeholder="معرف المستخدم (Firebase UID)"
+                className="px-3 py-2 border border-gray-300 rounded-xl bg-white font-mono dir-ltr"
+              />
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="البريد الإلكتروني للموظف"
+                className="px-3 py-2 border border-gray-300 rounded-xl bg-white font-mono dir-ltr"
+              />
+              <input
+                type="text"
+                required
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder="الاسم الكامل للموظف"
+                className="sm:col-span-2 px-3 py-2 border border-gray-300 rounded-xl bg-white"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <span className="font-bold text-gray-800 block">الصلاحيات الممنوحة:</span>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {STAFF_PERMISSION_LABELS.map((p) => (
+                  <label
+                    key={p.key}
+                    className={`flex items-center gap-2 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                      permissions.includes(p.key)
+                        ? 'bg-rose-50 border-rose-300 text-rose-950 font-bold'
+                        : 'bg-white border-gray-200 text-gray-600'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={permissions.includes(p.key)}
+                      onChange={() => togglePerm(p.key)}
+                      className="rounded text-rose-800"
+                    />
+                    <span>{p.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              className="bg-rose-800 hover:bg-rose-900 text-white font-bold py-2.5 px-5 rounded-xl cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>حفظ صلاحيات الموظف</span>
+            </button>
+          </form>
+
+          <div className="space-y-3 text-xs">
+            {staffList.length === 0 ? (
+              <p className="text-gray-400 text-center py-6">لا يوجد موظفون مضافون حالياً.</p>
+            ) : (
+              staffList.map((s) => (
+                <div
+                  key={s.id}
+                  className="p-4 rounded-2xl border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-gray-900 text-sm">{s.displayName}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          s.active ? 'bg-emerald-100 text-emerald-800' : 'bg-gray-100 text-gray-500'
+                        }`}
+                      >
+                        {s.active ? 'نشط' : 'موقوف'}
+                      </span>
+                    </div>
+                    <span className="font-mono text-gray-500 block">{s.email}</span>
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {s.permissions.map((perm) => (
+                        <span
+                          key={perm}
+                          className="bg-purple-50 text-purple-800 px-2 py-0.5 rounded text-[10px] font-bold"
+                        >
+                          {STAFF_PERMISSION_LABELS.find((x) => x.key === perm)?.label || perm}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      onClick={() => {
+                        setUserId(s.userId);
+                        setEmail(s.email);
+                        setDisplayName(s.displayName);
+                        setPermissions(s.permissions);
+                      }}
+                      className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 font-bold rounded-xl cursor-pointer"
+                    >
+                      تعديل الصلاحيات
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await updateDoc(doc(db, 'staff', s.id), {
+                            active: !s.active,
+                            updatedAt: new Date().toISOString(),
+                          });
+                          showToast(s.active ? 'تم تعطيل حساب الموظف' : 'تم تفعيل حساب الموظف');
+                          onRefresh();
+                        } catch (err) {
+                          logFirestoreError(err, OperationType.UPDATE, `staff/${s.id}`);
+                          showToast(getFriendlyFirestoreErrorMessage(err));
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-amber-50 text-amber-800 hover:bg-amber-100 font-bold rounded-xl cursor-pointer"
+                    >
+                      {s.active ? 'تعطيل' : 'تفعيل'}
+                    </button>
+                    <button
+                      onClick={() => handleDeleteStaff(s)}
+                      className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                      title="سحب الصلاحيات"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -49,6 +49,8 @@ export const AccountPage: React.FC<AccountPageProps> = ({ setCurrentTab, onOpenA
     userProfile,
     isAdmin,
     isSuperAdmin,
+    isPrimarySuperAdmin,
+    isStaff,
     logout,
     updateProfileData,
     resetPassword,
@@ -321,9 +323,17 @@ export const AccountPage: React.FC<AccountPageProps> = ({ setCurrentTab, onOpenA
               <h2 className="text-xl font-black text-gray-900">
                 {userProfile?.displayName || 'عميل متجر الوقزة'}
               </h2>
-              {isSuperAdmin ? (
+              {isPrimarySuperAdmin ? (
+                <span className="bg-gradient-to-r from-amber-200 to-yellow-100 text-rose-950 text-[10px] font-black px-2.5 py-0.5 rounded-md border border-amber-400">
+                  المسؤول الرئيسي والأساسي 👑
+                </span>
+              ) : isSuperAdmin ? (
                 <span className="bg-amber-100 text-amber-900 text-[10px] font-black px-2 py-0.5 rounded-md border border-amber-300">
                   المدير العام ⭐
+                </span>
+              ) : isAdmin && !isStaff ? (
+                <span className="bg-indigo-100 text-indigo-900 text-[10px] font-black px-2 py-0.5 rounded-md border border-indigo-300">
+                  مسؤول إداري 🛡️
                 </span>
               ) : isAdmin ? (
                 <span className="bg-blue-100 text-blue-900 text-[10px] font-black px-2 py-0.5 rounded-md border border-blue-300">

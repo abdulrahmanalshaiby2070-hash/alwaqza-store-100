@@ -18,7 +18,15 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isAdminByEmail() {
+    function isPrimarySuperAdmin() {
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email.lower() == 'alwqza.store@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isExistingAdminEmail() {
       return isSignedIn() &&
         'email' in request.auth.token &&
         'email_verified' in request.auth.token &&
@@ -26,11 +34,19 @@ service cloud.firestore {
         request.auth.token.email_verified == true;
     }
 
+    function isRegisteredAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        (!('active' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true);
+    }
+
+    function isAnyAdmin() {
+      return isPrimarySuperAdmin() || isExistingAdminEmail() || isRegisteredAdmin();
+    }
+
     function isSuperAdmin() {
-      return isAdminByEmail() || (
-        isSignedIn() &&
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isPrimarySuperAdmin();
     }
 
     function isActiveStaff() {
@@ -45,11 +61,11 @@ service cloud.firestore {
     }
 
     function isAdminOrStaff(perm) {
-      return isSuperAdmin() || hasStaffPerm(perm);
+      return isAnyAdmin() || hasStaffPerm(perm);
     }
 
     function isAnyAdminOrStaff() {
-      return isSuperAdmin() || isActiveStaff();
+      return isAnyAdmin() || isActiveStaff();
     }
 
     // ==================== Validation Blueprints ====================
@@ -62,7 +78,7 @@ service cloud.firestore {
         ]) &&
         data.userId is string && data.userId.size() <= 128 &&
         data.email is string && data.email.size() <= 256 &&
-        data.role in ['customer', 'staff', 'admin'] &&
+        data.role in ['customer', 'staff', 'admin', 'super_admin'] &&
         (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 128)) &&
         (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32)) &&
         (!('governorate' in data) || (data.governorate is string && data.governorate.size() <= 64)) &&
@@ -114,11 +130,14 @@ service cloud.firestore {
 
     function isValidAdmin(data) {
       return data.keys().hasAll(['userId', 'email', 'role']) &&
-        data.keys().hasOnly(['userId', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'email', 'displayName', 'role', 'isPrimary', 'active', 'addedBy', 'createdAt', 'updatedAt']) &&
         data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
         data.email is string && data.email.size() > 0 && data.email.size() <= 256 &&
-        data.role == 'admin' &&
+        data.role in ['admin', 'super_admin'] &&
         (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 128)) &&
+        (!('isPrimary' in data) || data.isPrimary is bool) &&
+        (!('active' in data) || data.active is bool) &&
+        (!('addedBy' in data) || (data.addedBy is string && data.addedBy.size() <= 256)) &&
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
@@ -368,20 +387,23 @@ service cloud.firestore {
       allow read: if true;
     }
 
-    // Admins registry (Super Admin only)
+    // Admins registry: ONLY Primary Super Admin can manage; other admins can read
     match /admins/{adminId} {
-      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isSuperAdmin());
-      allow list: if isSuperAdmin();
-      allow create, update: if isSuperAdmin() && isValidId(adminId) && isValidAdmin(incoming());
-      allow delete: if isSuperAdmin() && isValidId(adminId);
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAnyAdmin());
+      allow list: if isAnyAdmin();
+      allow create: if isPrimarySuperAdmin() && isValidId(adminId) && isValidAdmin(incoming());
+      allow update: if isPrimarySuperAdmin() && isValidId(adminId) && isValidAdmin(incoming()) &&
+        (existing().email.lower() != 'alwqza.store@gmail.com' || request.auth.uid == adminId);
+      allow delete: if isPrimarySuperAdmin() && isValidId(adminId) &&
+        existing().email.lower() != 'alwqza.store@gmail.com';
     }
 
-    // Staff RBAC registry (Super Admin manages; staff can read own record)
+    // Staff RBAC registry (Super Admin or authorized Admin manages; staff can read own record)
     match /staff/{staffId} {
-      allow get: if isSignedIn() && isValidId(staffId) && (request.auth.uid == staffId || isSuperAdmin());
-      allow list: if isSuperAdmin();
-      allow create, update: if isSuperAdmin() && isValidId(staffId) && isValidStaff(incoming());
-      allow delete: if isSuperAdmin() && isValidId(staffId);
+      allow get: if isSignedIn() && isValidId(staffId) && (request.auth.uid == staffId || isAnyAdmin());
+      allow list: if isAnyAdmin();
+      allow create, update: if isAnyAdmin() && isValidId(staffId) && isValidStaff(incoming());
+      allow delete: if isPrimarySuperAdmin() && isValidId(staffId);
     }
 
     // User profiles & saved addresses subcollection
@@ -392,19 +414,35 @@ service cloud.firestore {
         isValidId(userId) &&
         request.auth.uid == userId &&
         isValidUser(incoming()) &&
-        (incoming().role == 'customer' || isSuperAdmin());
+        (
+          incoming().role == 'customer' ||
+          (incoming().role == 'super_admin' && isPrimarySuperAdmin()) ||
+          (incoming().role == 'admin' && isAnyAdmin())
+        );
       allow update: if isSignedIn() &&
         isValidId(userId) &&
         isValidUser(incoming()) &&
         (
-          isSuperAdmin() ||
+          // Primary Super Admin can manage users, but alwqza.store cannot be modified by other accounts
+          (isPrimarySuperAdmin() && (existing().email.lower() != 'alwqza.store@gmail.com' || request.auth.uid == userId)) ||
+          // Existing Admin can update customer/staff profiles, but cannot touch super_admin
+          (
+            isAnyAdmin() &&
+            existing().role != 'super_admin' &&
+            incoming().role != 'super_admin' &&
+            existing().email.lower() != 'alwqza.store@gmail.com'
+          ) ||
+          // Self update
           (
             request.auth.uid == userId &&
             incoming().role == existing().role &&
             incoming().userId == existing().userId
           )
         );
-      allow delete: if isSignedIn() && isValidId(userId) && (isSuperAdmin() || request.auth.uid == userId);
+      allow delete: if isSignedIn() && isValidId(userId) && (
+        (isPrimarySuperAdmin() && existing().email.lower() != 'alwqza.store@gmail.com') ||
+        (request.auth.uid == userId && (!('email' in existing()) || existing().email.lower() != 'alwqza.store@gmail.com'))
+      );
 
       match /addresses/{addressId} {
         allow get: if isSignedIn() && isValidId(userId) && isValidId(addressId) && (request.auth.uid == userId || isAdminOrStaff('manage_customers'));

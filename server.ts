@@ -25,6 +25,97 @@ const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
 const ABSOLUTE_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const DEFAULT_IDLE_TIMEOUT_MINUTES = 60;
 
+const PRIMARY_SUPER_ADMIN_EMAIL = 'alwqza.store@gmail.com';
+const LEGACY_ADMIN_EMAIL = 'alwaqzastoreapp@gmail.com';
+
+const FIREBASE_CONFIG_PATH = path.join(__dirname, 'firebase-applet-config.json');
+let FIREBASE_PROJECT_ID = 'gen-lang-client-0569691542';
+try {
+  if (fs.existsSync(FIREBASE_CONFIG_PATH)) {
+    const rawConfig = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8'));
+    if (rawConfig.projectId) {
+      FIREBASE_PROJECT_ID = rawConfig.projectId;
+    }
+  }
+} catch {
+  // fallback to default
+}
+
+let cachedGoogleCerts: Record<string, string> = {};
+let certsExpiry = 0;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (Object.keys(cachedGoogleCerts).length > 0 && now < certsExpiry) {
+    return cachedGoogleCerts;
+  }
+  try {
+    const res = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+    );
+    if (res.ok) {
+      const data = (await res.json()) as Record<string, string>;
+      cachedGoogleCerts = data;
+      const cc = res.headers.get('cache-control');
+      const maxAgeMatch = cc?.match(/max-age=(\d+)/i);
+      const maxAge = maxAgeMatch ? parseInt(maxAgeMatch[1], 10) : 3600;
+      certsExpiry = now + maxAge * 1000;
+      return cachedGoogleCerts;
+    }
+  } catch (err) {
+    console.warn('Failed to fetch fresh Google public certificates:', err);
+  }
+  return cachedGoogleCerts;
+}
+
+interface DecodedFirebasePayload {
+  iss: string;
+  aud: string;
+  sub: string;
+  email?: string;
+  email_verified?: boolean;
+  exp: number;
+  iat: number;
+  name?: string;
+  picture?: string;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string,
+  expectedProjectId: string
+): Promise<DecodedFirebasePayload | null> {
+  try {
+    const parts = idToken.split('.');
+    if (parts.length !== 3) return null;
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    const payload = JSON.parse(
+      Buffer.from(parts[1], 'base64url').toString('utf8')
+    ) as DecodedFirebasePayload;
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+
+    const now = Math.floor(Date.now() / 1000);
+    if (!payload.exp || payload.exp < now) return null;
+    if (payload.aud !== expectedProjectId) return null;
+    if (payload.iss !== `https://securetoken.google.com/${expectedProjectId}`) return null;
+    if (!payload.sub) return null;
+
+    const certs = await getGooglePublicCerts();
+    const cert = certs[header.kid];
+    if (!cert) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    const valid = verifier.verify(cert, Buffer.from(parts[2], 'base64url'));
+    if (!valid) return null;
+
+    return payload;
+  } catch (err) {
+    console.error('Error verifying Firebase ID token:', err);
+    return null;
+  }
+}
+
 const VAULT_DIR = path.join(__dirname, '.server-data');
 const VAULT_FILE = path.join(VAULT_DIR, 'super-admin-vault.json');
 const UPLOADS_DIR = path.join(VAULT_DIR, 'uploads');
@@ -36,6 +127,9 @@ interface AdminSession {
   expiresAt: number;
   ipMasked: string;
   userAgentShort: string;
+  role?: 'super_admin' | 'admin';
+  email?: string;
+  isPrimary?: boolean;
 }
 
 interface RateLimitBucket {
@@ -521,6 +615,81 @@ async function startServer() {
 
   // ==================== Super Admin Auth Routes ====================
 
+  app.post('/api/super-admin/firebase-login', async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    const now = Date.now();
+    pruneExpiredSessions(now);
+
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken) {
+      res.status(400).json({ ok: false, error: 'رمز التعريف الرقمي (Firebase ID Token) مفقود.' });
+      return;
+    }
+
+    const payload = await verifyFirebaseIdToken(idToken, FIREBASE_PROJECT_ID);
+    if (!payload || !payload.email || payload.email_verified !== true) {
+      addAuditLog('UNAUTHORIZED_ACCESS_BLOCKED', ip, 'فشل التحقق المشفر أو عدم توثيق البريد من Firebase ID token');
+      saveVault(vault);
+      res.status(401).json({ ok: false, error: 'تعذر التحقق المشفر من هوية الحساب أو أن البريد غير موثّق عبر Firebase.' });
+      return;
+    }
+
+    const userEmail = payload.email.trim().toLowerCase();
+    const isPrimary = userEmail === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase();
+
+    if (!isPrimary) {
+      addAuditLog(
+        'UNAUTHORIZED_ACCESS_BLOCKED',
+        ip,
+        `محاولة دخول مرفوضة لبوابة المسؤول الرئيسي عبر البريد: ${userEmail}`
+      );
+      saveVault(vault);
+      res.status(403).json({
+        ok: false,
+        error: `صلاحيات المسؤول الرئيسي والأساسي حصرية لحساب المالك المعتمد (${PRIMARY_SUPER_ADMIN_EMAIL}).`,
+      });
+      return;
+    }
+
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    const idleTimeoutMs = getIdleTimeoutMs();
+    const session: AdminSession = {
+      id: sessionId,
+      createdAt: now,
+      lastActivityAt: now,
+      expiresAt: now + ABSOLUTE_SESSION_TTL_MS,
+      ipMasked: maskIp(ip),
+      userAgentShort: String(req.headers['user-agent'] || '').slice(0, 80),
+      role: 'super_admin',
+      email: userEmail,
+      isPrimary: true,
+    };
+    vault.sessions[sessionId] = session;
+
+    addAuditLog(
+      'LOGIN_SUCCESS',
+      ip,
+      `تسجيل دخول موثّق للمسؤول الرئيسي والأساسي (${PRIMARY_SUPER_ADMIN_EMAIL}) عبر Firebase Auth`
+    );
+    saveVault(vault);
+
+    const signedToken = signSessionId(sessionId);
+    setSessionCookie(req, res, signedToken);
+
+    res.json({
+      ok: true,
+      authenticated: true,
+      token: signedToken,
+      role: session.role,
+      isPrimary: session.isPrimary,
+      email: userEmail,
+      expiresAt: session.expiresAt,
+      idleTimeoutMs,
+      idleExpiresAt: session.lastActivityAt + idleTimeoutMs,
+      remainingIdleSeconds: Math.floor(idleTimeoutMs / 1000),
+    });
+  });
+
   app.post('/api/super-admin/login', async (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const rateKey = `login:${ip}`;
@@ -608,9 +777,12 @@ async function startServer() {
       expiresAt: now + ABSOLUTE_SESSION_TTL_MS,
       ipMasked: maskIp(ip),
       userAgentShort: String(req.headers['user-agent'] || '').slice(0, 80),
+      role: 'super_admin',
+      isPrimary: true,
+      email: PRIMARY_SUPER_ADMIN_EMAIL,
     };
     vault.sessions[sessionId] = session;
-    addAuditLog('LOGIN_SUCCESS', ip, 'تسجيل دخول ناجح للمسؤول الرئيسي');
+    addAuditLog('LOGIN_SUCCESS', ip, 'تسجيل دخول ناجح للمسؤول الرئيسي عبر الرمز السري');
     saveVault(vault);
 
     const signedToken = signSessionId(sessionId);
@@ -620,6 +792,9 @@ async function startServer() {
       ok: true,
       authenticated: true,
       token: signedToken,
+      role: 'super_admin',
+      isPrimary: true,
+      email: PRIMARY_SUPER_ADMIN_EMAIL,
       expiresAt: session.expiresAt,
       idleTimeoutMs,
       idleExpiresAt: session.lastActivityAt + idleTimeoutMs,
@@ -637,6 +812,7 @@ async function startServer() {
       res.json({
         ok: true,
         authenticated: false,
+        primaryAdminEmail: PRIMARY_SUPER_ADMIN_EMAIL,
         expiredReason: reason === 'expired_idle' ? 'inactivity' : undefined,
       });
       return;
@@ -650,6 +826,12 @@ async function startServer() {
     res.json({
       ok: true,
       authenticated: true,
+      role: session.role || 'super_admin',
+      isPrimary:
+        session.isPrimary ??
+        (session.email?.toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase()),
+      email: session.email || PRIMARY_SUPER_ADMIN_EMAIL,
+      primaryAdminEmail: PRIMARY_SUPER_ADMIN_EMAIL,
       expiresAt: session.expiresAt,
       idleTimeoutMs,
       idleExpiresAt,

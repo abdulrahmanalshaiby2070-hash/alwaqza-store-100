@@ -9,7 +9,7 @@
         "email": { "type": "string", "maxLength": 256 },
         "displayName": { "type": "string", "maxLength": 128 },
         "phoneNumber": { "type": "string", "maxLength": 32 },
-        "role": { "type": "string", "enum": ["customer", "staff", "admin"], "maxLength": 32 },
+        "role": { "type": "string", "enum": ["customer", "staff", "admin", "super_admin"], "maxLength": 32 },
         "governorate": { "type": "string", "maxLength": 64 },
         "city": { "type": "string", "maxLength": 64 },
         "address": { "type": "string", "maxLength": 512 },
@@ -23,13 +23,16 @@
     },
     "Admin": {
       "title": "Admin Record",
-      "description": "Designated super admin record",
+      "description": "Designated administrator or super admin record",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "maxLength": 128 },
         "email": { "type": "string", "maxLength": 256 },
         "displayName": { "type": "string", "maxLength": 128 },
-        "role": { "type": "string", "enum": ["admin"], "maxLength": 16 },
+        "role": { "type": "string", "enum": ["admin", "super_admin"], "maxLength": 32 },
+        "isPrimary": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "addedBy": { "type": "string", "maxLength": 256 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
