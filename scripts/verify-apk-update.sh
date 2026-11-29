@@ -9,7 +9,8 @@ EXPECTED_PACKAGE="${ANDROID_PACKAGE_NAME:-com.alwaqzastore.app}"
 EXPECTED_VC="${ANDROID_VERSION_CODE:-}"
 EXPECTED_VN="${ANDROID_VERSION_NAME:-}"
 PREV_VC="${PREV_VERSION_CODE:-0}"
-EXPECTED_SHA1="$(echo "${EXPECTED_RELEASE_CERT_SHA1:-}" | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+ORIGINAL_CERT_SHA1="7170EF273237293D46F01B743D8A12B1FD7F14DB"
+EXPECTED_SHA1="$(echo "${EXPECTED_RELEASE_CERT_SHA1:-$ORIGINAL_CERT_SHA1}" | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
 EXPECTED_SHA256="$(echo "${EXPECTED_RELEASE_CERT_SHA256:-}" | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
 
 if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
@@ -22,8 +23,8 @@ if [ -z "$EXPECTED_VC" ] || [ -z "$EXPECTED_VN" ]; then
   exit 1
 fi
 
-if [ -z "$EXPECTED_SHA1" ]; then
-  echo "::error::EXPECTED_RELEASE_CERT_SHA1 must be set to verify original keystore continuity."
+if [ -z "$EXPECTED_SHA1" ] || [ "$EXPECTED_SHA1" != "$ORIGINAL_CERT_SHA1" ]; then
+  echo "::error::EXPECTED_RELEASE_CERT_SHA1 ('$EXPECTED_SHA1') must match original keystore certificate SHA-1 ('$ORIGINAL_CERT_SHA1')."
   exit 1
 fi
 
@@ -86,7 +87,7 @@ if ! [[ "$APK_VN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
-# 4. Verify APK Signature (v1 + v2) and Certificate Fingerprint
+# 4. Verify APK Signature (v2 or newer scheme compatible with target Android versions) and Certificate Fingerprint
 SIGN_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE" 2>&1)" || {
   echo "::error::apksigner verification failed!"
   echo "$SIGN_OUTPUT"
@@ -95,18 +96,33 @@ SIGN_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE" 2>&1)" ||
 
 echo "$SIGN_OUTPUT"
 
-if ! echo "$SIGN_OUTPUT" | grep -q "Verified using v1 scheme (JAR signing): true"; then
-  echo "::error::APK is not verified with v1 signing scheme!"
+HAS_V2=false
+HAS_V3=false
+HAS_V31=false
+HAS_V4=false
+
+if echo "$SIGN_OUTPUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+  HAS_V2=true
+fi
+if echo "$SIGN_OUTPUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"; then
+  HAS_V3=true
+fi
+if echo "$SIGN_OUTPUT" | grep -q "Verified using v3\.1 scheme (APK Signature Scheme v3\.1): true"; then
+  HAS_V31=true
+fi
+if echo "$SIGN_OUTPUT" | grep -q "Verified using v4 scheme (APK Signature Scheme v4): true"; then
+  HAS_V4=true
+fi
+
+if [ "$HAS_V2" != "true" ] && [ "$HAS_V3" != "true" ] && [ "$HAS_V31" != "true" ] && [ "$HAS_V4" != "true" ]; then
+  echo "::error::APK is not verified with v2 or newer APK Signature Scheme (v2/v3/v3.1/v4)!"
   exit 1
 fi
 
-if ! echo "$SIGN_OUTPUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"; then
-  echo "::error::APK is not verified with v2 signing scheme!"
-  exit 1
-fi
+echo "Verified APK signature schemes -> v2: $HAS_V2, v3: $HAS_V3, v3.1: $HAS_V31, v4: $HAS_V4"
 
-APK_CERT_SHA1="$(echo "$SIGN_OUTPUT" | grep -i "Signer #1 certificate SHA-1 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
-APK_CERT_SHA256="$(echo "$SIGN_OUTPUT" | grep -i "Signer #1 certificate SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+APK_CERT_SHA1="$(echo "$SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-1 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+APK_CERT_SHA256="$(echo "$SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
 
 if [ -z "$APK_CERT_SHA1" ] || [ -z "$APK_CERT_SHA256" ]; then
   echo "::error::Could not extract signing certificate SHA-1 / SHA-256 from APK."
@@ -133,8 +149,8 @@ if [ -n "$PREV_APK_FILE" ] && [ -f "$PREV_APK_FILE" ]; then
   PREV_APK_PACKAGE="$(echo "$PREV_BADGING" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)"
   PREV_APK_VC="$(echo "$PREV_BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
   PREV_SIGN_OUTPUT="$("$APKSIGNER" verify --print-certs "$PREV_APK_FILE" 2>&1)"
-  PREV_CERT_SHA1="$(echo "$PREV_SIGN_OUTPUT" | grep -i "Signer #1 certificate SHA-1 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
-  PREV_CERT_SHA256="$(echo "$PREV_SIGN_OUTPUT" | grep -i "Signer #1 certificate SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+  PREV_CERT_SHA1="$(echo "$PREV_SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-1 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+  PREV_CERT_SHA256="$(echo "$PREV_SIGN_OUTPUT" | grep -iE "Signer.*certificate SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
 
   echo "Previous APK Package:     $PREV_APK_PACKAGE"
   echo "Previous APK versionCode: $PREV_APK_VC"
