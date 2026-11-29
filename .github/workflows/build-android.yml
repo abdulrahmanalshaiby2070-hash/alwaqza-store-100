@@ -347,8 +347,8 @@ jobs:
           if [ -n "$STAGED_APK" ]; then
             bash scripts/verify-apk-update.sh "$STAGED_APK" "$STAGED_AAB" "${PREV_RELEASE_APK:-}"
           elif [ -n "$STAGED_AAB" ]; then
-            echo "AAB-only build: verifying AAB signature..."
-            jarsigner -verify -verbose -certs "$STAGED_AAB" | grep -qi "jar verified"
+            echo "AAB-only build: verifying AAB signature and certificate fingerprints..."
+            bash scripts/verify-apk-update.sh "" "$STAGED_AAB" ""
           else
             echo "::error::No Release APK or Release AAB was generated!"
             exit 1
